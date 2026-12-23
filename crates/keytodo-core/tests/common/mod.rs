@@ -16,6 +16,7 @@ use axum::{
 };
 use jiff::{Timestamp, ToSpan};
 use keytodo_core::{Credentials, KeyTodo, S3Config};
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -46,6 +47,8 @@ pub struct Inner {
     faults: Vec<(Op, usize, Fault)>,
     ticks: i64,
     frozen: bool,
+    /// 設定すると、全リクエストがテスト側の許可を待ってから処理される。
+    gate: Option<mpsc::UnboundedSender<(String, oneshot::Sender<()>)>>,
 }
 
 #[derive(Clone, Default)]
@@ -83,6 +86,45 @@ impl FakeS3 {
     /// LastModifiedを進めず、秒精度による同時刻を再現する。
     pub fn freeze_clock(&self) {
         self.0.lock().unwrap().frozen = true;
+    }
+
+    /// `a` と `b` (アクセスキーが "a" と "b" のクライアント)を1リクエストずつ交互に進める。
+    ///
+    /// 両方が待っている時点で次に進める側を `schedule` から順に選び(trueならb)、
+    /// 使い切った後はaを選ぶ。実際に行った選択を返す。
+    pub async fn interleave<A, B>(
+        &self,
+        a: impl Future<Output = A>,
+        b: impl Future<Output = B>,
+        schedule: &[bool],
+    ) -> Vec<bool> {
+        let (sender, mut arrivals) = mpsc::unbounded_channel();
+        self.0.lock().unwrap().gate = Some(sender);
+        let (mut a, mut b) = (std::pin::pin!(a), std::pin::pin!(b));
+        let mut done = [false; 2];
+        let mut waiting: [Option<oneshot::Sender<()>>; 2] = [None, None];
+        let mut choices = Vec::new();
+        while !(done[0] && done[1]) {
+            if (0..2).all(|i| done[i] || waiting[i].is_some()) {
+                let next = if waiting[0].is_some() && waiting[1].is_some() {
+                    let choice = schedule.get(choices.len()).copied().unwrap_or(false);
+                    choices.push(choice);
+                    usize::from(choice)
+                } else {
+                    usize::from(waiting[0].is_none())
+                };
+                waiting[next].take().unwrap().send(()).unwrap();
+            }
+            tokio::select! {
+                _ = &mut a, if !done[0] => done[0] = true,
+                _ = &mut b, if !done[1] => done[1] = true,
+                Some((client, permit)) = arrivals.recv() => {
+                    waiting[usize::from(client == "b")] = Some(permit);
+                }
+            }
+        }
+        self.0.lock().unwrap().gate = None;
+        choices
     }
 
     pub fn insert(&self, key: &str, body: &str) {
@@ -144,8 +186,21 @@ async fn handle(State(fake): State<FakeS3>, request: Request) -> Response {
         _ => Op::Get,
     };
 
+    let gate = fake.0.lock().unwrap().gate.clone();
+    if let Some(gate) = gate {
+        let authorization = parts.headers["authorization"].to_str().unwrap();
+        let client = authorization.split(['=', '/']).nth(1).unwrap();
+        let (permit, permitted) = oneshot::channel();
+        gate.send((client.to_string(), permit)).unwrap();
+        permitted.await.unwrap();
+    }
+
     let mut inner = fake.0.lock().unwrap();
     inner.log.push(op);
+    // ファイル名の上限に由来する、MinIO等の制限。
+    if op != Op::List && key.split('/').any(|segment| segment.len() > 255) {
+        return error(400, "KeyTooLongError");
+    }
     let fault = inner
         .faults
         .iter_mut()
@@ -221,9 +276,10 @@ async fn handle(State(fake): State<FakeS3>, request: Request) -> Response {
             let mut xml = format!(
                 "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>{truncated}</IsTruncated>"
             );
-            for (key, (_, modified)) in page {
+            for (key, (body, modified)) in page {
                 xml += &format!(
-                    "<Contents><Key>{key}</Key><LastModified>{modified}</LastModified></Contents>"
+                    "<Contents><Key>{key}</Key><LastModified>{modified}</LastModified><Size>{}</Size></Contents>",
+                    body.len()
                 );
             }
             if truncated {

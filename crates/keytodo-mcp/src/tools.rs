@@ -248,13 +248,13 @@ impl Server {
             Ok(value) => return CallToolResult::structured(value),
             Err(error) => error,
         };
-        log::warn!("tool call failed: {error}");
         let code = match &error {
             Error::Validation(_) => "invalid_input",
             Error::NotFound(_) => "not_found",
             Error::Partial { .. } => "partial_success",
             _ => "storage_error",
         };
+        log::warn!("tool call failed: {code}{}", log_detail(&error));
         let mut body = json!({ "error": { "code": code, "message": error.to_string() } });
         if let Error::Partial {
             task: Some(task), ..
@@ -263,6 +263,20 @@ impl Server {
             body["task"] = json!(self.view(*task));
         }
         CallToolResult::structured_error(body)
+    }
+}
+
+/// ログに出してよい情報だけを取り出す。入力値やストレージが返した文言には、
+/// タスクの内容やObject Keyが含まれ得るため使わない。
+fn log_detail(error: &Error) -> String {
+    match error {
+        Error::Storage {
+            operation, status, ..
+        } => format!(" ({operation}: HTTP {status})"),
+        Error::Transport { .. } => format!(" ({error})"),
+        Error::InvalidResponse { operation, .. } => format!(" ({operation}: invalid response)"),
+        Error::Partial { source, .. } => log_detail(source),
+        Error::Validation(_) | Error::Config(_) | Error::NotFound(_) => String::new(),
     }
 }
 

@@ -65,28 +65,30 @@ cargo build --release -p keytodo-mcp --no-default-features --features lambda
 1タスクを1オブジェクトとし、一覧に必要な情報はすべてObject Keyに格納します。本文は説明のUTF-8テキストです。
 
 ```text
-<root>/v1/active/<id>.<due>.<name>.<category>.<tags>
-<root>/v1/archive/<id>.<due>.<name>.<category>.<tags>
+<root>/v1/active/<id>.<rev>.<nonce>.<size>.<due>.<name>.<category>.<tags>
+<root>/v1/archive/<id>.<rev>.<nonce>.<size>.<due>.<name>.<category>.<tags>
 ```
 
 - `id` はULID、`due` はUTCの `20261224T145900Z` 形式です。
+- `rev`(8桁)、`nonce`(16桁)、`size`(8桁)は固定長の16進数で、更新のたびに増える版、同時書き込みを区別する乱数、本文のbyte数です。
 - `name`、`category`、各タグはpaddingなしのBase64URLです。タグは `~` で区切り、未設定の項目は `~` とします。
+- `<id>` 以降は255 bytesごとに `/` で区切ります。ファイル名の上限が255 bytesのストレージ(MinIO等)でも保存するためです。読み取るときは `/` を取り除いてから解釈します。
 - タスク名は100 bytes以下、キー全体は1024 bytes以下です。`archive` は `active` より1 byte長いため、常に `archive` 側の長さで検証します。
 
 ## 整合性
 
 ロックは行わず、Last Write Winsとします。
 
-- 移動は、コピーの成功を確認してから元を削除します。削除に失敗すると `partial_success` を返します。同じ操作を再実行すると、残った削除だけが行われます。
-- 同じIDのオブジェクトが複数ある場合は、LastModifiedが最も新しいものを採用します。多くのストレージでは秒精度のため、同時刻なら `archive` を優先します。
+- 書き込みは、説明だけの更新も含めて毎回新しいキーに行い、成功を確認してから古いキーを削除します。キーは再利用しないため、複数の端末が同時に操作しても、最新の版が削除されることはありません。
+- 削除に失敗すると `partial_success` を返します。同じ操作を再実行すると復旧します。
+- 同じIDのオブジェクトが複数ある場合は、`rev` が最も大きいものを採用します。同じ版から同時に更新された場合は、LastModifiedが新しい方を採用します。
+- 本文の長さが `size` と一致しないオブジェクトは、書き込みが不完全なものとして無視します。
 - 有効なタスクだけの一覧は `active/` しか参照しません。完了の途中で削除に失敗したタスクは、再実行するまでこの一覧に残ります。
 - `create_task` は呼び出しごとに新しいIDを採番するため、再実行すると重複します。
 
 ## ストレージの要件
 
-PUT、GET、DELETE、ListObjectsV2、AWS Signature Version 4に対応している必要があります。COPYは任意です。
-
-キーの最後の区切りは255 bytesを超えることがあります。オブジェクトをファイル名として保存するストレージ(MinIOやファイルシステムをバックエンドとするもの)では、長い名前やタグを持つタスクの書き込みが拒否される場合があります。
+PUT、GET、DELETE、ListObjectsV2、AWS Signature Version 4に対応している必要があります。COPYは任意です。LISTには書き込みと削除が直ちに反映される必要があります(強い整合性)。
 
 ## 開発
 

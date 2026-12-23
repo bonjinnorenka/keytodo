@@ -51,3 +51,13 @@ pub fn router(todo: KeyTodo, time_zone: jiff::tz::TimeZone, http: &HttpConfig) -
                 .with_body("ok"))
         }))
 }
+
+/// `filter` (RUST_LOGと同じ書式)に従うロガーを作る。
+pub fn logger(filter: &str) -> env_logger::Builder {
+    let mut builder = env_logger::Builder::new();
+    // rmcpは詳細なログにToolの引数(タスクの内容)をそのまま出力する。
+    builder
+        .parse_filters(filter)
+        .filter_module("rmcp", log::LevelFilter::Warn);
+    builder
+}

@@ -1,7 +1,9 @@
 mod common;
 
 use common::{FakeS3, Fault, Op};
-use keytodo_core::{AddressingStyle, CopyMode, Error, KeyTodo, NewTask, Status, Task, TaskPatch};
+use keytodo_core::{
+    AddressingStyle, CopyMode, Error, KeyTodo, NewTask, Status, Task, TaskId, TaskPatch,
+};
 
 fn new_task(name: &str, description: &str) -> NewTask {
     NewTask {
@@ -49,7 +51,7 @@ async fn operations_use_the_specified_s3_requests() {
         ..Default::default()
     };
     todo.update(task.id, description).await.unwrap();
-    assert_eq!(fake.take_log(), [Op::List, Op::List, Op::Put]);
+    assert_eq!(fake.take_log(), [Op::List, Op::List, Op::Put, Op::Delete]);
 
     todo.update(task.id, rename("豆乳")).await.unwrap();
     assert_eq!(fake.take_log(), [Op::List, Op::List, Op::Copy, Op::Delete]);
@@ -265,7 +267,11 @@ async fn a_failed_task_deletion_never_resurrects_old_content() {
 
 #[tokio::test]
 async fn unsupported_copy_falls_back_to_get_and_put() {
-    for fault in [Fault::Status(501), Fault::IgnoreCopyHeader] {
+    // COPYヘッダーが無視された場合は、空のオブジェクトを片付けてから代替する。
+    for (fault, cleanup) in [
+        (Fault::Status(501), &[][..]),
+        (Fault::IgnoreCopyHeader, &[Op::Delete]),
+    ] {
         let (fake, todo) = FakeS3::start_default().await;
         let task = todo.create(new_task("a", "本文")).await.unwrap();
         fake.take_log();
@@ -273,7 +279,12 @@ async fn unsupported_copy_falls_back_to_get_and_put() {
         todo.complete(task.id).await.unwrap();
         assert_eq!(
             fake.take_log(),
-            [Op::List, Op::List, Op::Copy, Op::Get, Op::Put, Op::Delete]
+            [
+                &[Op::List, Op::List, Op::Copy],
+                cleanup,
+                &[Op::Get, Op::Put, Op::Delete]
+            ]
+            .concat()
         );
         assert_eq!(todo.get(task.id).await.unwrap().description, "本文");
         assert_eq!(fake.keys().len(), 1);
@@ -339,4 +350,157 @@ async fn transport_errors_include_the_root_cause() {
         error.to_string().to_lowercase().contains("refused"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn data_survives_when_copy_fallback_and_cleanup_both_fail() {
+    for (mode, failing) in [
+        (CopyMode::Auto, Some(Op::Get)),
+        (CopyMode::Auto, Some(Op::Put)),
+        (CopyMode::Native, None),
+    ] {
+        let (fake, mut config) = FakeS3::start().await;
+        config.copy_mode = mode;
+        let todo = KeyTodo::new(&config).unwrap();
+        let task = todo.create(new_task("a", "本文")).await.unwrap();
+        fake.fail(Op::Copy, 1, Fault::IgnoreCopyHeader);
+        if let Some(op) = failing {
+            fake.fail(Op::Delete, 1, Fault::Status(503));
+            fake.fail(op, 1, Fault::Status(500));
+        }
+        assert!(todo.complete(task.id).await.is_err());
+        assert_eq!(fake.keys().len(), 2, "the empty copy must remain");
+
+        // 残った空のオブジェクトは採用されない。
+        let detail = todo.get(task.id).await.unwrap();
+        assert_eq!(
+            (detail.task.status, detail.description.as_str()),
+            (Status::Active, "本文")
+        );
+        let list = todo.list(None).await.unwrap();
+        assert_eq!((list.tasks.len(), list.skipped_keys.len()), (1, 1));
+
+        // 再実行で元の内容のまま完了し、空のオブジェクトも片付く。
+        todo.complete(task.id).await.unwrap();
+        let detail = todo.get(task.id).await.unwrap();
+        assert_eq!(
+            (detail.task.status, detail.description.as_str()),
+            (Status::Archive, "本文")
+        );
+        assert_eq!(fake.keys().len(), 1);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    Complete,
+    Reopen,
+    Rename,
+    Describe,
+}
+
+impl Action {
+    async fn run(self, todo: &KeyTodo, id: TaskId) -> Result<Task, Error> {
+        match self {
+            Self::Complete => todo.complete(id).await,
+            Self::Reopen => todo.reopen(id).await,
+            Self::Rename => todo.update(id, rename("renamed")).await,
+            Self::Describe => {
+                let patch = TaskPatch {
+                    description: Some("edited".into()),
+                    ..Default::default()
+                };
+                todo.update(id, patch).await
+            }
+        }
+    }
+}
+
+/// 2つの操作のリクエストが取り得るすべての順序を試し、タスクが失われないことを確認する。
+async fn explore(first: Action, second: Action) {
+    let (fake, config) = FakeS3::start().await;
+    // 時刻では新旧を区別できない、最も厳しい条件で確認する。
+    fake.freeze_clock();
+    let client = |access_key: &str| {
+        let mut config = config.clone();
+        config.credentials.access_key_id = access_key.into();
+        KeyTodo::new(&config).unwrap()
+    };
+    let (a, b) = (client("a"), client("b"));
+
+    // 重複なし、完了が新しい重複、再オープンが新しい重複。
+    for setup in [
+        &[][..],
+        &[Action::Complete],
+        &[Action::Complete, Action::Reopen],
+    ] {
+        let mut schedule = Vec::new();
+        loop {
+            fake.0.lock().unwrap().objects.clear();
+            let id = a.create(new_task("a", "keep")).await.unwrap().id;
+            for (i, action) in setup.iter().enumerate() {
+                if i + 1 == setup.len() {
+                    fake.fail(Op::Delete, 1, Fault::Status(503));
+                    partial(action.run(&a, id).await.unwrap_err());
+                } else {
+                    action.run(&a, id).await.unwrap();
+                }
+            }
+
+            let choices = fake
+                .interleave(first.run(&a, id), second.run(&b, id), &schedule)
+                .await;
+            let context = format!("{first:?} / {second:?}, setup {setup:?}, order {choices:?}");
+            let detail = a.get(id).await.unwrap_or_else(|e| panic!("{e}: {context}"));
+            assert!(
+                ["keep", "edited"].contains(&detail.description.as_str()),
+                "{context}"
+            );
+            // その後の操作で1つに収束する。
+            a.complete(id).await.unwrap();
+            assert_eq!(fake.keys().len(), 1, "{context}");
+
+            // 深さ優先で次の順序へ。
+            schedule = choices;
+            while schedule.pop_if(|last| *last).is_some() {}
+            match schedule.last_mut() {
+                Some(last) => *last = true,
+                None => break,
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn concurrent_complete_and_reopen_never_lose_the_task() {
+    explore(Action::Complete, Action::Reopen).await;
+}
+
+#[tokio::test]
+async fn concurrent_updates_never_lose_the_task() {
+    explore(Action::Rename, Action::Reopen).await;
+    explore(Action::Describe, Action::Complete).await;
+}
+
+#[tokio::test]
+async fn path_segments_stay_within_255_bytes() {
+    let (fake, todo) = FakeS3::start_default().await;
+    let task = NewTask {
+        name: "あ".repeat(33),
+        category: Some("分類".repeat(20)),
+        tags: (0..10).map(|i| format!("長いタグその{i}")).collect(),
+        description: "本文".into(),
+        ..Default::default()
+    };
+    let id = todo.create(task.clone()).await.unwrap().id;
+    todo.complete(id).await.unwrap();
+    for key in fake.keys() {
+        assert!(key.len() > 255);
+        assert!(key.split('/').all(|segment| segment.len() <= 255), "{key}");
+    }
+    let detail = todo.get(id).await.unwrap();
+    assert_eq!(detail.task.name, task.name);
+    assert_eq!(detail.task.category, task.category);
+    assert_eq!(detail.task.tags, task.tags);
+    assert_eq!(detail.description, "本文");
 }

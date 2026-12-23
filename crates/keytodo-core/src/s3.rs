@@ -16,6 +16,7 @@ const CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 pub(crate) struct Object {
     pub key: String,
     pub last_modified: Timestamp,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -33,20 +34,19 @@ pub(crate) struct S3Client {
     list_page_size: Option<u16>,
 }
 
-enum CopyOutcome {
+pub(crate) enum CopyOutcome {
+    /// 複製の成功を確認済み。
     Copied(Option<Timestamp>),
-    /// 非対応として明示的に拒否された。コピー先には何も書かれていない。
-    Rejected(Error),
-    /// 成功応答だがCOPYの結果を含まない。COPYヘッダーが無視され、
+    /// COPYに対応していない。`residue` なら、COPYヘッダーが無視されて
     /// コピー先に空のオブジェクトが作られた可能性がある。
-    Ignored,
+    Unsupported { residue: bool },
 }
 
 impl S3Client {
     pub fn new(config: &S3Config) -> Result<Self> {
         let invalid = |message: String| Error::Config(message);
-        let url = Url::parse(&config.endpoint)
-            .map_err(|e| invalid(format!("invalid endpoint {:?}: {e}", config.endpoint)))?;
+        let url =
+            Url::parse(&config.endpoint).map_err(|e| invalid(format!("invalid endpoint: {e}")))?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
             || url.password().is_some()
@@ -159,7 +159,11 @@ impl S3Client {
                 .body(body);
         }
 
-        let transport = |source| Error::Transport { operation, source };
+        // URLのパスはタスク名等を復元できるObject Keyなので、エラーに残さない。
+        let transport = |source: reqwest::Error| Error::Transport {
+            operation,
+            source: source.without_url(),
+        };
         let response = request.send().await.map_err(transport)?;
         let status = response.status();
         let body = response.bytes().await.map_err(transport)?.to_vec();
@@ -216,6 +220,7 @@ impl S3Client {
                 objects.push(Object {
                     last_modified: parse_timestamp("LIST", &item.last_modified)?,
                     key: item.key,
+                    size: item.size,
                 });
             }
             if !page.is_truncated {
@@ -233,41 +238,11 @@ impl S3Client {
         }
     }
 
-    /// `source` を `destination` に複製する。Okなら複製の成功を確認済みで、元を削除してよい。
-    pub async fn copy(&self, source: &str, destination: &str) -> Result<Option<Timestamp>> {
+    pub async fn copy(&self, source: &str, destination: &str) -> Result<CopyOutcome> {
         if self.copy_mode == CopyMode::GetPut {
-            return self.get_put(source, destination).await;
+            return Ok(CopyOutcome::Unsupported { residue: false });
         }
         let auto = self.copy_mode == CopyMode::Auto;
-        match self.native_copy(source, destination).await? {
-            CopyOutcome::Copied(last_modified) => Ok(last_modified),
-            CopyOutcome::Rejected(_) if auto => self.get_put(source, destination).await,
-            CopyOutcome::Rejected(error) => Err(error),
-            CopyOutcome::Ignored => {
-                let result = if auto {
-                    self.get_put(source, destination).await
-                } else {
-                    Err(Error::InvalidResponse {
-                        operation: "COPY",
-                        message: "response does not contain CopyObjectResult".into(),
-                    })
-                };
-                if result.is_err() {
-                    // 空のオブジェクトが残ると、LastModifiedが新しいため正しいデータより優先されてしまう。
-                    let _ = self.delete(destination).await;
-                }
-                result
-            }
-        }
-    }
-
-    async fn get_put(&self, source: &str, destination: &str) -> Result<Option<Timestamp>> {
-        let body = self.get(source).await?;
-        self.put(destination, body).await?;
-        Ok(None)
-    }
-
-    async fn native_copy(&self, source: &str, destination: &str) -> Result<CopyOutcome> {
         let headers = vec![(
             "x-amz-copy-source",
             format!("{}/{}", self.bucket, uri_encode(source, true)),
@@ -277,7 +252,9 @@ impl S3Client {
             .await
         {
             Ok(body) => body,
-            Err(e) if is_unsupported(&e) => return Ok(CopyOutcome::Rejected(e)),
+            Err(e) if auto && is_unsupported(&e) => {
+                return Ok(CopyOutcome::Unsupported { residue: false });
+            }
             Err(e) => return Err(e),
         };
         // COPYはHTTP 200でも本文でエラーを返すことがある。
@@ -290,13 +267,17 @@ impl S3Client {
             }
             Some("Error") => {
                 let error = storage_error("COPY", StatusCode::OK, &body);
-                if is_unsupported(&error) {
-                    Ok(CopyOutcome::Rejected(error))
+                if auto && is_unsupported(&error) {
+                    Ok(CopyOutcome::Unsupported { residue: false })
                 } else {
                     Err(error)
                 }
             }
-            _ => Ok(CopyOutcome::Ignored),
+            _ if auto => Ok(CopyOutcome::Unsupported { residue: true }),
+            _ => Err(Error::InvalidResponse {
+                operation: "COPY",
+                message: "response does not contain CopyObjectResult".into(),
+            }),
         }
     }
 }
@@ -324,6 +305,7 @@ struct ListBucketResult {
 struct ListItem {
     key: String,
     last_modified: String,
+    size: u64,
 }
 
 #[derive(Deserialize)]

@@ -6,7 +6,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into());
+    keytodo_mcp::logger(&filter).init();
 
     let config = Config::from_env()?;
     let todo = KeyTodo::new(&config.s3)?;

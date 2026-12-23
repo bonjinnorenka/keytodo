@@ -1,14 +1,21 @@
-use jiff::tz::TimeZone;
+use jiff::{Timestamp, tz::TimeZone};
+use ulid::Ulid;
 
 use crate::{
     Error, NewTask, Result, S3Config, Status, Task, TaskDetail, TaskId, TaskList, TaskPatch,
-    key::KeySpace,
-    s3::{Object, S3Client, is_no_such_key},
+    key::{KeySpace, Version},
+    s3::{CopyOutcome, Object, S3Client, is_no_such_key},
 };
 
 /// KeyTodoの操作一式。内部状態を持たず、安価にcloneできる。
 ///
-/// 複数端末からの更新はLast Write Wins。ロックは行わない。
+/// 複数端末からの更新はLast Write Wins。ロックは行わず、次の規則でタスクの消失を防ぐ。
+///
+/// - 書き込みごとに新しいキーを使い、同じキーには二度と書き込まない。
+/// - 新しい版は、確認できたどの版よりも大きい。
+/// - 削除するのは、残す版よりも小さいことを確認したキーだけとする。
+///
+/// 版の大小はどの端末から見ても同じなので、最大の版は同時に操作しても削除されない。
 #[derive(Debug, Clone)]
 pub struct KeyTodo {
     s3: S3Client,
@@ -19,12 +26,16 @@ pub struct KeyTodo {
 struct Stored {
     key: String,
     task: Task,
+    version: Version,
+    last_modified: Timestamp,
+    /// 本文の長さがキーの記録と一致する。COPYを無視したストレージが作る空のオブジェクトは一致しない。
+    complete: bool,
 }
 
 /// 同じIDのオブジェクト群。通常は1つだが、移動の途中で失敗すると複数になる。
 struct Located {
     current: Stored,
-    /// 古い順。
+    /// 不完全なもの、続いて古い順。
     stale: Vec<Stored>,
 }
 
@@ -51,7 +62,9 @@ impl KeyTodo {
             tags: unique(new.tags),
             updated_at: None,
         };
-        let key = self.keys.validated_key(&task)?;
+        let key = self
+            .keys
+            .validated_key(&task, new_version(None, new.description.len())?)?;
         self.s3.put(&key, new.description.into_bytes()).await?;
         Ok(task)
     }
@@ -70,7 +83,8 @@ impl KeyTodo {
             let prefix = self.keys.status_prefix(status);
             for object in self.s3.list(&prefix).await? {
                 match self.stored(&object) {
-                    Some(item) => stored.push(item),
+                    Some(item) if item.complete => stored.push(item),
+                    Some(item) => skipped_keys.push(item.key),
                     // コンソール等が作るフォルダのマーカーは無視する。
                     None if object.key == prefix => {}
                     None => skipped_keys.push(object.key),
@@ -78,7 +92,7 @@ impl KeyTodo {
             }
         }
 
-        stored.sort_by(|a, b| a.task.id.cmp(&b.task.id).then_with(|| b.recency(a)));
+        stored.sort_by(|a, b| a.task.id.cmp(&b.task.id).then_with(|| b.order(a)));
         stored.dedup_by_key(|item| item.task.id);
         let mut tasks: Vec<Task> = stored.into_iter().map(|item| item.task).collect();
         tasks.sort_by_key(|task| (task.due.is_none(), task.due, task.id));
@@ -91,7 +105,7 @@ impl KeyTodo {
     pub async fn get(&self, id: TaskId) -> Result<TaskDetail> {
         let mut retried = false;
         loop {
-            let Stored { key, task } = self.locate(id).await?.current;
+            let Stored { key, task, .. } = self.locate(id).await?.current;
             match self.s3.get(&key).await {
                 Ok(body) => {
                     let description =
@@ -147,15 +161,14 @@ impl KeyTodo {
 
     /// タスクを削除する。戻り値は、対象が存在したかどうか。
     pub async fn delete(&self, id: TaskId) -> Result<bool> {
-        let located = match self.locate(id).await {
-            Ok(located) => located,
-            Err(Error::NotFound(_)) => return Ok(false),
-            Err(e) => return Err(e),
+        let mut found = self.find(id).await?;
+        let Some(newest) = found.pop() else {
+            return Ok(false);
         };
         // 最新のものを先に消すと、途中で失敗した場合に古い内容が復活してしまう。
-        self.delete_all(located.stale.into_iter().map(|s| s.key), None)
+        self.delete_all(found.into_iter().map(|s| s.key), None)
             .await?;
-        self.delete_all([located.current.key], None).await?;
+        self.delete_all([newest.key], None).await?;
         Ok(true)
     }
 
@@ -168,8 +181,8 @@ impl KeyTodo {
 
     /// 新しい状態を書き込み、成功を確認してから同じIDの他のオブジェクトを削除する。
     ///
-    /// 書き込み先が現在のキーと同じなら書き込みを省くため、削除に失敗した操作を
-    /// 再実行すると、残った削除だけが行われる。
+    /// 状態が変わらなければ書き込みを省くため、削除に失敗した操作を再実行すると、
+    /// 残った削除だけが行われる。
     async fn store(
         &self,
         located: Located,
@@ -177,26 +190,61 @@ impl KeyTodo {
         description: Option<String>,
     ) -> Result<Task> {
         let Located { current, stale } = located;
-        let key = self.keys.validated_key(&task)?;
-        if let Some(description) = description {
-            self.s3.put(&key, description.into_bytes()).await?;
-            task.updated_at = None;
-        } else if key != current.key {
-            task.updated_at = match self.s3.copy(&current.key, &key).await {
-                Err(e) if is_no_such_key(&e) => {
-                    return Err(Error::NotFound(task.id.to_string()));
+        let mut obsolete: Vec<String> = stale.iter().map(|stored| stored.key.clone()).collect();
+        if description.is_some() || task != current.task {
+            let rev = stale
+                .iter()
+                .chain([&current])
+                .map(|stored| stored.version.rev)
+                .max();
+            task.updated_at = match description {
+                Some(description) => {
+                    let version = new_version(rev, description.len())?;
+                    let key = self.keys.validated_key(&task, version)?;
+                    self.s3.put(&key, description.into_bytes()).await?;
+                    None
                 }
-                result => result?,
+                None => match self.copy(&current, &task, rev).await {
+                    Err(e) if is_no_such_key(&e) => {
+                        return Err(Error::NotFound(task.id.to_string()));
+                    }
+                    result => result?,
+                },
             };
+            obsolete.push(current.key);
         }
-
-        let obsolete = stale
-            .into_iter()
-            .chain([current])
-            .map(|stored| stored.key)
-            .filter(|old| *old != key);
         self.delete_all(obsolete, Some(&task)).await?;
         Ok(task)
+    }
+
+    /// 本文を保ったまま、新しいキーに複製する。
+    async fn copy(
+        &self,
+        source: &Stored,
+        task: &Task,
+        rev: Option<u32>,
+    ) -> Result<Option<Timestamp>> {
+        let size = source.version.size as usize;
+        let key = self.keys.validated_key(task, new_version(rev, size)?)?;
+        let residue = match self.s3.copy(&source.key, &key).await? {
+            CopyOutcome::Copied(last_modified) => return Ok(last_modified),
+            CopyOutcome::Unsupported { residue } => residue,
+        };
+        if residue {
+            // 残っても不完全な版として無視されるため、失敗してよい。
+            let _ = self.s3.delete(&key).await;
+        }
+        let body = self.s3.get(&source.key).await?;
+        if body.len() != size {
+            return Err(Error::InvalidResponse {
+                operation: "GET",
+                message: "body length does not match the object key".into(),
+            });
+        }
+        // 他の端末が残骸として削除している可能性があるため、同じキーは使わない。
+        let key = self.keys.validated_key(task, new_version(rev, size)?)?;
+        self.s3.put(&key, body).await?;
+        Ok(None)
     }
 
     /// 一部が失敗しても残りの削除を試みる。
@@ -224,38 +272,65 @@ impl KeyTodo {
     }
 
     async fn locate(&self, id: TaskId) -> Result<Located> {
+        let mut found = self.find(id).await?;
+        match found.pop() {
+            Some(current) if current.complete => Ok(Located {
+                current,
+                stale: found,
+            }),
+            _ => Err(Error::NotFound(id.to_string())),
+        }
+    }
+
+    /// 同じIDの全オブジェクトを、不完全なもの、続いて古い順に返す。
+    async fn find(&self, id: TaskId) -> Result<Vec<Stored>> {
         let mut found = Vec::new();
         for status in [Status::Active, Status::Archive] {
             let objects = self.s3.list(&self.keys.task_prefix(status, id)).await?;
             found.extend(objects.iter().filter_map(|object| self.stored(object)));
         }
-        found.sort_by(Stored::recency);
-        let current = found.pop().ok_or_else(|| Error::NotFound(id.to_string()))?;
-        Ok(Located {
-            current,
-            stale: found,
-        })
+        found.sort_by(Stored::order);
+        Ok(found)
     }
 
     fn stored(&self, object: &Object) -> Option<Stored> {
-        let mut task = self.keys.parse(&object.key)?;
+        let (mut task, version) = self.keys.parse(&object.key)?;
         task.updated_at = Some(object.last_modified);
         Some(Stored {
             key: object.key.clone(),
             task,
+            version,
+            last_modified: object.last_modified,
+            complete: object.size == u64::from(version.size),
         })
     }
 }
 
 impl Stored {
-    /// 新しいものほど大きい。LastModifiedは秒精度のストレージが多く、同値になり得るため、
-    /// どの端末でも同じ結果になるようStatus(archiveを優先)とキーで順序を決める。
-    fn recency(&self, other: &Self) -> std::cmp::Ordering {
-        let rank = |s: &Self| (s.task.updated_at, s.task.status);
+    /// 新しいものほど大きい。同じ版から同時に書かれたもの同士はLastModifiedで決め、
+    /// 同時刻ならどの端末でも同じ結果になるようキーで決める。
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        let rank = |s: &Self| (s.complete, s.version.rev, s.last_modified);
         rank(self)
             .cmp(&rank(other))
             .then_with(|| self.key.cmp(&other.key))
     }
+}
+
+/// `latest` は確認できた最大のrev。
+fn new_version(latest: Option<u32>, size: usize) -> Result<Version> {
+    let rev = match latest {
+        None => 0,
+        Some(rev) => rev
+            .checked_add(1)
+            .ok_or_else(|| Error::Validation("task has been updated too many times".into()))?,
+    };
+    Ok(Version {
+        rev,
+        nonce: Ulid::generate().random() as u64,
+        size: u32::try_from(size)
+            .map_err(|_| Error::Validation("description is too large".into()))?,
+    })
 }
 
 fn unique(tags: Vec<String>) -> Vec<String> {

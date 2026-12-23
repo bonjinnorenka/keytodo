@@ -68,7 +68,7 @@ pub struct TaskDetail {
 pub struct TaskList {
     /// 期限の早い順。期限なしは末尾。
     pub tasks: Vec<Task>,
-    /// KeyTodoの形式として解釈できず、読み飛ばしたキー。
+    /// KeyTodoの形式として解釈できない、または書き込みが不完全なため、読み飛ばしたキー。
     pub skipped_keys: Vec<String>,
 }
 
