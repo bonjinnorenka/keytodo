@@ -254,8 +254,16 @@ impl Server {
             Error::Partial { .. } => "partial_success",
             _ => "storage_error",
         };
-        log::warn!("tool call failed: {code}{}", log_detail(&error));
-        let mut body = json!({ "error": { "code": code, "message": error.to_string() } });
+        // 入力の誤りは値を含むため、ログには種類だけを残す。
+        let (message, detail) = match &error {
+            Error::Validation(_) | Error::NotFound(_) => (error.to_string(), String::new()),
+            _ => {
+                let message = safe_message(&error);
+                (message.clone(), format!(": {message}"))
+            }
+        };
+        log::warn!("tool call failed: {code}{detail}");
+        let mut body = json!({ "error": { "code": code, "message": message } });
         if let Error::Partial {
             task: Some(task), ..
         } = error
@@ -266,17 +274,27 @@ impl Server {
     }
 }
 
-/// ログに出してよい情報だけを取り出す。入力値やストレージが返した文言には、
-/// タスクの内容やObject Keyが含まれ得るため使わない。
-fn log_detail(error: &Error) -> String {
+/// ログとクライアントに出してよい情報だけでエラーを説明する。ストレージが返した文言には、
+/// リクエストの認証情報やObject Keyが含まれ得るため使わない。
+fn safe_message(error: &Error) -> String {
     match error {
         Error::Storage {
             operation, status, ..
-        } => format!(" ({operation}: HTTP {status})"),
-        Error::Transport { .. } => format!(" ({error})"),
-        Error::InvalidResponse { operation, .. } => format!(" ({operation}: invalid response)"),
-        Error::Partial { source, .. } => log_detail(source),
-        Error::Validation(_) | Error::Config(_) | Error::NotFound(_) => String::new(),
+        } => format!("storage returned HTTP {status} during {operation}"),
+        Error::Transport { .. } => error.to_string(),
+        Error::InvalidResponse { operation, .. } => {
+            format!("storage returned invalid data during {operation}")
+        }
+        Error::Partial {
+            remaining_keys,
+            source,
+            ..
+        } => format!(
+            "partially completed: {} stale object(s) could not be deleted, retry the same operation ({})",
+            remaining_keys.len(),
+            safe_message(source)
+        ),
+        Error::Validation(_) | Error::Config(_) | Error::NotFound(_) => "invalid request".into(),
     }
 }
 
@@ -294,5 +312,30 @@ impl ServerHandler for Server {
                 "Personal todo list. Dates without an offset are interpreted in {zone}. \
                  If a tool returns the error code partial_success, call it again with the same arguments."
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_failures_do_not_expose_storage_messages_or_keys() {
+        let error = Error::Partial {
+            task: None,
+            remaining_keys: vec!["secret-key".into()],
+            source: Box::new(Error::Storage {
+                operation: "DELETE",
+                status: 503,
+                code: "secret-code".into(),
+                message: "secret-token".into(),
+            }),
+        };
+        let message = safe_message(&error);
+        assert!(!message.contains("secret"), "{message}");
+        assert!(
+            message.contains("retry") && message.contains("503"),
+            "{message}"
+        );
     }
 }

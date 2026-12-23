@@ -204,7 +204,7 @@ impl KeyTodo {
                     self.s3.put(&key, description.into_bytes()).await?;
                     None
                 }
-                None => match self.copy(&current, &task, rev).await {
+                None => match self.copy(&current, &task, rev, &mut obsolete).await {
                     Err(e) if is_no_such_key(&e) => {
                         return Err(Error::NotFound(task.id.to_string()));
                     }
@@ -217,31 +217,39 @@ impl KeyTodo {
         Ok(task)
     }
 
-    /// 本文を保ったまま、新しいキーに複製する。
+    /// 本文を保ったまま、新しいキーに複製する。残す版より小さい残骸は `obsolete` に加える。
     async fn copy(
         &self,
         source: &Stored,
         task: &Task,
-        rev: Option<u32>,
+        mut rev: Option<u32>,
+        obsolete: &mut Vec<String>,
     ) -> Result<Option<Timestamp>> {
         let size = source.version.size as usize;
-        let key = self.keys.validated_key(task, new_version(rev, size)?)?;
-        let residue = match self.s3.copy(&source.key, &key).await? {
-            CopyOutcome::Copied(last_modified) => return Ok(last_modified),
-            CopyOutcome::Unsupported { residue } => residue,
+        // 本文が空なら複製は不要。COPYを無視したストレージが作る空のオブジェクトとも区別できない。
+        let body = if size == 0 {
+            Vec::new()
+        } else {
+            let version = new_version(rev, size)?;
+            let key = self.keys.validated_key(task, version)?;
+            match self.s3.copy(&source.key, &key).await? {
+                CopyOutcome::Copied(last_modified) => return Ok(last_modified),
+                CopyOutcome::Unsupported { residue: false } => {}
+                CopyOutcome::Unsupported { residue: true } => {
+                    // 実際には複製されていて、他の端末が最新版として扱っているかもしれない。
+                    // すぐには消さず、より大きい版を書いてから他の古い版と同様に削除する。
+                    rev = Some(version.rev);
+                    obsolete.push(key);
+                }
+            }
+            self.s3.get(&source.key).await?
         };
-        if residue {
-            // 残っても不完全な版として無視されるため、失敗してよい。
-            let _ = self.s3.delete(&key).await;
-        }
-        let body = self.s3.get(&source.key).await?;
         if body.len() != size {
             return Err(Error::InvalidResponse {
                 operation: "GET",
                 message: "body length does not match the object key".into(),
             });
         }
-        // 他の端末が残骸として削除している可能性があるため、同じキーは使わない。
         let key = self.keys.validated_key(task, new_version(rev, size)?)?;
         self.s3.put(&key, body).await?;
         Ok(None)

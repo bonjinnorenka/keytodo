@@ -1,4 +1,4 @@
-//! ログにタスクの内容や認証情報が出ないことを確認する。
+//! ログとエラー応答にタスクの内容や認証情報が出ないことを確認する。
 //! ロガーはプロセス全体で共有されるため、専用のファイルに置く。
 
 use std::sync::Mutex;
@@ -85,7 +85,7 @@ async fn call(endpoint: &str, tool: &str, arguments: Value) -> Value {
 }
 
 #[tokio::test]
-async fn logs_contain_no_task_content_or_credentials() {
+async fn logs_and_responses_contain_no_task_content_or_credentials() {
     log::set_boxed_logger(Box::new(Capture(keytodo_mcp::logger("trace").build()))).unwrap();
     log::set_max_level(log::LevelFilter::Trace);
 
@@ -117,6 +117,10 @@ async fn logs_contain_no_task_content_or_credentials() {
         let response = call(endpoint, tool, arguments).await;
         let error = &response["result"]["structuredContent"]["error"];
         assert_eq!(error["code"], code, "{response}");
+        // 入力値の誤りは、呼び出し元が渡した値をそのまま示してよい。
+        if code == "storage_error" {
+            assert_no_secrets(&response.to_string());
+        }
     }
 
     let lines = std::mem::take(&mut *LINES.lock().unwrap());
@@ -125,9 +129,13 @@ async fn logs_contain_no_task_content_or_credentials() {
         .filter(|line| line.contains("tool call failed"));
     assert_eq!(failures.count(), 5);
     for line in lines.iter() {
-        // "c2VjcmV0LXRhc2s" はBase64URLの "secret-task"。
-        for secret in ["secret-", "c2VjcmV0LXRhc2s", "Signature="] {
-            assert!(!line.contains(secret), "leaked {secret:?}: {line}");
-        }
+        assert_no_secrets(line);
+    }
+}
+
+fn assert_no_secrets(text: &str) {
+    // "c2VjcmV0LXRhc2s" はBase64URLの "secret-task"。
+    for secret in ["secret-", "c2VjcmV0LXRhc2s", "Signature="] {
+        assert!(!text.contains(secret), "leaked {secret:?}: {text}");
     }
 }

@@ -35,6 +35,8 @@ pub enum Fault {
     ErrorInBody,
     /// COPYヘッダーを無視し、空のオブジェクトをPUTしたものとして扱う。
     IgnoreCopyHeader,
+    /// COPYは成功させるが、応答にCopyObjectResultを含めない。
+    CopyWithoutResult,
     /// 続きがあると示しながら、continuation tokenを返さない。
     TruncateWithoutToken,
 }
@@ -48,7 +50,7 @@ pub struct Inner {
     ticks: i64,
     frozen: bool,
     /// 設定すると、全リクエストがテスト側の許可を待ってから処理される。
-    gate: Option<mpsc::UnboundedSender<(String, oneshot::Sender<()>)>>,
+    gate: Option<mpsc::UnboundedSender<(String, Op, oneshot::Sender<()>)>>,
 }
 
 #[derive(Clone, Default)]
@@ -91,7 +93,8 @@ impl FakeS3 {
     /// `a` と `b` (アクセスキーが "a" と "b" のクライアント)を1リクエストずつ交互に進める。
     ///
     /// 両方が待っている時点で次に進める側を `schedule` から順に選び(trueならb)、
-    /// 使い切った後はaを選ぶ。実際に行った選択を返す。
+    /// 使い切った後はaを選ぶ。実際に行った選択を返す。両方とも読み取りなら、
+    /// どちらを先に進めても結果は同じなので選択の対象にしない。
     pub async fn interleave<A, B>(
         &self,
         a: impl Future<Output = A>,
@@ -102,24 +105,27 @@ impl FakeS3 {
         self.0.lock().unwrap().gate = Some(sender);
         let (mut a, mut b) = (std::pin::pin!(a), std::pin::pin!(b));
         let mut done = [false; 2];
-        let mut waiting: [Option<oneshot::Sender<()>>; 2] = [None, None];
+        let mut waiting: [Option<(Op, oneshot::Sender<()>)>; 2] = [None, None];
         let mut choices = Vec::new();
         while !(done[0] && done[1]) {
             if (0..2).all(|i| done[i] || waiting[i].is_some()) {
-                let next = if waiting[0].is_some() && waiting[1].is_some() {
+                let is_read = |op: Op| matches!(op, Op::List | Op::Get);
+                let next = if let [Some((a, _)), Some((b, _))] = &waiting
+                    && !(is_read(*a) && is_read(*b))
+                {
                     let choice = schedule.get(choices.len()).copied().unwrap_or(false);
                     choices.push(choice);
                     usize::from(choice)
                 } else {
                     usize::from(waiting[0].is_none())
                 };
-                waiting[next].take().unwrap().send(()).unwrap();
+                waiting[next].take().unwrap().1.send(()).unwrap();
             }
             tokio::select! {
                 _ = &mut a, if !done[0] => done[0] = true,
                 _ = &mut b, if !done[1] => done[1] = true,
-                Some((client, permit)) = arrivals.recv() => {
-                    waiting[usize::from(client == "b")] = Some(permit);
+                Some((client, op, permit)) = arrivals.recv() => {
+                    waiting[usize::from(client == "b")] = Some((op, permit));
                 }
             }
         }
@@ -191,7 +197,7 @@ async fn handle(State(fake): State<FakeS3>, request: Request) -> Response {
         let authorization = parts.headers["authorization"].to_str().unwrap();
         let client = authorization.split(['=', '/']).nth(1).unwrap();
         let (permit, permitted) = oneshot::channel();
-        gate.send((client.to_string(), permit)).unwrap();
+        gate.send((client.to_string(), op, permit)).unwrap();
         permitted.await.unwrap();
     }
 
@@ -222,6 +228,14 @@ async fn handle(State(fake): State<FakeS3>, request: Request) -> Response {
         Some(Fault::IgnoreCopyHeader) => {
             let now = inner.now();
             inner.objects.insert(key, (vec![], now));
+            return StatusCode::OK.into_response();
+        }
+        Some(Fault::CopyWithoutResult) => {
+            let Some((body, _)) = inner.objects.get(&copy_source.unwrap()).cloned() else {
+                return error(404, "NoSuchKey");
+            };
+            let now = inner.now();
+            inner.objects.insert(key, (body, now));
             return StatusCode::OK.into_response();
         }
         Some(Fault::TruncateWithoutToken) => {

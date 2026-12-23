@@ -37,8 +37,8 @@ pub(crate) struct S3Client {
 pub(crate) enum CopyOutcome {
     /// 複製の成功を確認済み。
     Copied(Option<Timestamp>),
-    /// COPYに対応していない。`residue` なら、COPYヘッダーが無視されて
-    /// コピー先に空のオブジェクトが作られた可能性がある。
+    /// COPYに対応していない。`residue` なら成功応答に結果が含まれず、コピー先に
+    /// 空のオブジェクト(COPYヘッダーが無視された場合)か、正しい複製があり得る。
     Unsupported { residue: bool },
 }
 

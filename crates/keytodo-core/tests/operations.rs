@@ -267,7 +267,7 @@ async fn a_failed_task_deletion_never_resurrects_old_content() {
 
 #[tokio::test]
 async fn unsupported_copy_falls_back_to_get_and_put() {
-    // COPYヘッダーが無視された場合は、空のオブジェクトを片付けてから代替する。
+    // コピー先に何かが残り得る場合は、代替の書き込みが成功した後で片付ける。
     for (fault, cleanup) in [
         (Fault::Status(501), &[][..]),
         (Fault::IgnoreCopyHeader, &[Op::Delete]),
@@ -280,9 +280,8 @@ async fn unsupported_copy_falls_back_to_get_and_put() {
         assert_eq!(
             fake.take_log(),
             [
-                &[Op::List, Op::List, Op::Copy],
-                cleanup,
-                &[Op::Get, Op::Put, Op::Delete]
+                &[Op::List, Op::List, Op::Copy, Op::Get, Op::Put, Op::Delete][..],
+                cleanup
             ]
             .concat()
         );
@@ -365,7 +364,6 @@ async fn data_survives_when_copy_fallback_and_cleanup_both_fail() {
         let task = todo.create(new_task("a", "本文")).await.unwrap();
         fake.fail(Op::Copy, 1, Fault::IgnoreCopyHeader);
         if let Some(op) = failing {
-            fake.fail(Op::Delete, 1, Fault::Status(503));
             fake.fail(op, 1, Fault::Status(500));
         }
         assert!(todo.complete(task.id).await.is_err());
@@ -417,10 +415,20 @@ impl Action {
 }
 
 /// 2つの操作のリクエストが取り得るすべての順序を試し、タスクが失われないことを確認する。
-async fn explore(first: Action, second: Action) {
+///
+/// `copy_fault` を指定すると、COPYは常にその挙動になる。
+async fn explore(
+    [first, second]: [Action; 2],
+    description: &str,
+    copy_fault: Option<Fault>,
+    setups: &[&[Action]],
+) {
     let (fake, config) = FakeS3::start().await;
     // 時刻では新旧を区別できない、最も厳しい条件で確認する。
     fake.freeze_clock();
+    if let Some(fault) = copy_fault {
+        fake.fail(Op::Copy, usize::MAX, fault);
+    }
     let client = |access_key: &str| {
         let mut config = config.clone();
         config.credentials.access_key_id = access_key.into();
@@ -428,16 +436,11 @@ async fn explore(first: Action, second: Action) {
     };
     let (a, b) = (client("a"), client("b"));
 
-    // 重複なし、完了が新しい重複、再オープンが新しい重複。
-    for setup in [
-        &[][..],
-        &[Action::Complete],
-        &[Action::Complete, Action::Reopen],
-    ] {
+    for setup in setups {
         let mut schedule = Vec::new();
         loop {
             fake.0.lock().unwrap().objects.clear();
-            let id = a.create(new_task("a", "keep")).await.unwrap().id;
+            let id = a.create(new_task("a", description)).await.unwrap().id;
             for (i, action) in setup.iter().enumerate() {
                 if i + 1 == setup.len() {
                     fake.fail(Op::Delete, 1, Fault::Status(503));
@@ -450,10 +453,12 @@ async fn explore(first: Action, second: Action) {
             let choices = fake
                 .interleave(first.run(&a, id), second.run(&b, id), &schedule)
                 .await;
-            let context = format!("{first:?} / {second:?}, setup {setup:?}, order {choices:?}");
+            let context = format!(
+                "{first:?} / {second:?}, {copy_fault:?}, setup {setup:?}, order {choices:?}"
+            );
             let detail = a.get(id).await.unwrap_or_else(|e| panic!("{e}: {context}"));
             assert!(
-                ["keep", "edited"].contains(&detail.description.as_str()),
+                [description, "edited"].contains(&detail.description.as_str()),
                 "{context}"
             );
             // その後の操作で1つに収束する。
@@ -471,15 +476,47 @@ async fn explore(first: Action, second: Action) {
     }
 }
 
+/// 重複なし、完了が新しい重複、再オープンが新しい重複。
+const SETUPS: &[&[Action]] = &[
+    &[],
+    &[Action::Complete],
+    &[Action::Complete, Action::Reopen],
+];
+
 #[tokio::test]
 async fn concurrent_complete_and_reopen_never_lose_the_task() {
-    explore(Action::Complete, Action::Reopen).await;
+    explore([Action::Complete, Action::Reopen], "keep", None, SETUPS).await;
 }
 
 #[tokio::test]
 async fn concurrent_updates_never_lose_the_task() {
-    explore(Action::Rename, Action::Reopen).await;
-    explore(Action::Describe, Action::Complete).await;
+    explore([Action::Rename, Action::Reopen], "keep", None, SETUPS).await;
+    explore([Action::Describe, Action::Complete], "keep", None, SETUPS).await;
+}
+
+#[tokio::test]
+async fn concurrent_updates_never_lose_an_empty_task_without_copy_support() {
+    for fault in [Fault::IgnoreCopyHeader, Fault::CopyWithoutResult] {
+        for actions in [
+            [Action::Complete, Action::Complete],
+            [Action::Complete, Action::Reopen],
+        ] {
+            explore(actions, "", Some(fault), SETUPS).await;
+        }
+    }
+}
+
+// 代替処理はリクエストが多く順序の数が膨らむため、重複のない状態からだけ試す。
+#[tokio::test]
+async fn concurrent_updates_never_lose_the_task_when_copy_is_ignored() {
+    let actions = [Action::Complete, Action::Complete];
+    explore(actions, "keep", Some(Fault::IgnoreCopyHeader), &[&[]]).await;
+}
+
+#[tokio::test]
+async fn concurrent_updates_never_lose_the_task_when_copy_returns_no_result() {
+    let actions = [Action::Complete, Action::Complete];
+    explore(actions, "keep", Some(Fault::CopyWithoutResult), &[&[]]).await;
 }
 
 #[tokio::test]

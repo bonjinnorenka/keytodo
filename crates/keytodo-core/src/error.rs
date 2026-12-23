@@ -15,6 +15,9 @@ pub enum Error {
     NotFound(String),
 
     /// ストレージがエラー応答を返した。
+    ///
+    /// `code` と `message` はストレージが返したままの文字列で、リクエストの内容を含み得る。
+    /// ログや第三者への応答に使わないこと。
     #[error("storage error during {operation}: HTTP {status} {code}: {message}")]
     Storage {
         operation: &'static str,
