@@ -1,0 +1,27 @@
+[package]
+name = "keytodo-core"
+description = "S3互換オブジェクトストレージをデータベースとして使うTodo管理のコアライブラリ"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.22"
+hex = "0.4"
+hmac = "0.13"
+jiff.workspace = true
+quick-xml = { version = "0.43", features = ["serialize"] }
+reqwest = { workspace = true, features = ["rustls"] }
+serde.workspace = true
+sha2 = "0.11"
+thiserror.workspace = true
+ulid = "3"
+
+[dev-dependencies]
+axum = "0.8"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
