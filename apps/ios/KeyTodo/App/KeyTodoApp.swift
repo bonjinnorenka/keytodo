@@ -15,6 +15,7 @@ struct KeyTodoApp: App {
 /// 接続設定があれば一覧、なければ初期設定画面。
 struct RootView: View {
     @Environment(AppModel.self) private var appModel
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         Group {
@@ -29,5 +30,9 @@ struct RootView: View {
             }
         }
         .tint(AppColors.selected)
+        // ロック中の起動などでKeychainを読めなかった場合、前面に出たときに読み直して復旧する。
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active, appModel.keychainReadError { appModel.reload() }
+        }
     }
 }

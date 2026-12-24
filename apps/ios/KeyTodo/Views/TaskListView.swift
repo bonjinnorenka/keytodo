@@ -175,19 +175,44 @@ struct TaskListView: View {
 
     // MARK: - 本文
 
-    @ViewBuilder
     private var content: some View {
         let status = viewModel.selectedTab
-        if viewModel.loaded.contains(status) || viewModel.errors[status] != nil {
-            if viewModel.visibleTasks.isEmpty {
-                emptyState
-            } else {
-                taskList
+        return VStack(spacing: 0) {
+            // 表示中の一覧が最新でないことを知らせる。一覧が空のときはemptyStateで知らせる。
+            if let error = viewModel.errors[status], !viewModel.baseTasks.isEmpty {
+                loadErrorBanner(error, status: status)
             }
-        } else {
-            ProgressView()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if viewModel.loaded.contains(status) || viewModel.errors[status] != nil {
+                if viewModel.visibleTasks.isEmpty {
+                    emptyState
+                } else {
+                    taskList
+                }
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
+    }
+
+    private func loadErrorBanner(_ error: RepositoryError, status: TodoTask.Status) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("一覧を更新できません。表示は最新ではない可能性があります。")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AppColors.red)
+                Text(error.listMessage)
+                    .font(.footnote)
+                    .foregroundStyle(AppColors.sub)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button("もう一度試す") { Task { await viewModel.load(status) } }
+                .font(.subheadline.weight(.bold))
+                .disabled(viewModel.loading.contains(status))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(AppColors.soft)
     }
 
     private var taskList: some View {
@@ -236,7 +261,7 @@ struct TaskListView: View {
             ContentUnavailableView {
                 Label("一覧を取得できません", systemImage: "exclamationmark.triangle")
             } description: {
-                Text(error.message)
+                Text(error.listMessage)
             } actions: {
                 Button("もう一度試す") { Task { await viewModel.load(status) } }
                     .buttonStyle(.borderedProminent)

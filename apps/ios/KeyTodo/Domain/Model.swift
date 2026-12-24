@@ -117,4 +117,10 @@ enum RepositoryError: Error, Sendable, Equatable {
         case .notConfigured: "接続設定をしてください。"
         }
     }
+
+    /// 一覧の取得に失敗したときのメッセージ。読み取りは再試行しても重複しないため、
+    /// 書き込み向けの「先に一覧を更新」ではなく再試行を促す。
+    var listMessage: String {
+        self == .transport ? "通信に失敗しました。もう一度試してください。" : message
+    }
 }
