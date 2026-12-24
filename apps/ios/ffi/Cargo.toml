@@ -1,0 +1,24 @@
+[package]
+name = "keytodo-ffi"
+description = "UniFFI bindings for keytodo-core, used by the KeyTodo iOS app"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+
+# monorepo内だが、UniFFI生成コードがunsafeを含むためルートのworkspaceには
+# 入れず独立したworkspaceとする。
+[workspace]
+
+[lib]
+crate-type = ["lib", "staticlib"]
+
+[dependencies]
+keytodo-core = { path = "../../../crates/keytodo-core" }
+jiff = "0.2"
+uniffi = { version = "0.33", features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+# keytodo-core は unsafe_code = forbid なので、UniFFI生成コードを含むこのcrate側で許可する。
+[lints.rust]
+unsafe_code = "allow"
