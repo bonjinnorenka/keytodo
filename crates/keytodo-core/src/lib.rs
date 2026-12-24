@@ -12,6 +12,7 @@ mod model;
 mod s3;
 mod service;
 mod sigv4;
+mod transport;
 
 pub use config::{AddressingStyle, CopyMode, Credentials, S3Config};
 pub use due::{Due, DueInput};

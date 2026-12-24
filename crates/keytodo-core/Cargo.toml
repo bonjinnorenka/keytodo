@@ -22,6 +22,14 @@ sha2 = "0.11"
 thiserror.workspace = true
 ulid = "3"
 
+# Workers(wasm32)ではJSの時計と乱数を使う。reqwestはfetchになるためfutureが!Sendになる。
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+jiff = { workspace = true, features = ["js"] }
+send_wrapper = { version = "0.6", features = ["futures"] }
+futures-util = { version = "0.3", default-features = false }
+worker = "0.9"
+
 [dev-dependencies]
 axum = "0.8"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }

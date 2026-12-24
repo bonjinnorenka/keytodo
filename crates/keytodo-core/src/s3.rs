@@ -2,12 +2,13 @@
 
 use jiff::Timestamp;
 use quick_xml::{Reader, events::Event};
-use reqwest::{Client, Method, StatusCode, Url};
+use reqwest::{Method, StatusCode, Url};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
     AddressingStyle, CopyMode, Credentials, Error, Result, S3Config,
     sigv4::{SigningRequest, sign, uri_encode},
+    transport::{Outgoing, Transport},
 };
 
 const CONTENT_TYPE: &str = "text/plain; charset=utf-8";
@@ -21,7 +22,7 @@ pub(crate) struct Object {
 
 #[derive(Debug, Clone)]
 pub(crate) struct S3Client {
-    http: Client,
+    transport: Transport,
     /// `https://host[:port]`
     origin: String,
     host: String,
@@ -93,15 +94,11 @@ impl S3Client {
             host = format!("{host}:{port}");
         }
 
-        let http = Client::builder().timeout(config.timeout);
-        // 署名はホストとパスに結び付くため、リダイレクト先には追従できない。
-        let http = http.redirect(reqwest::redirect::Policy::none());
-        let http = http
-            .build()
+        let transport = Transport::new(config.timeout)
             .map_err(|e| invalid(format!("failed to build HTTP client: {e}")))?;
 
         Ok(Self {
-            http,
+            transport,
             origin: format!("{}://{host}", url.scheme()),
             host,
             base_path,
@@ -145,28 +142,17 @@ impl S3Client {
         );
 
         let separator = if query.is_empty() { "" } else { "?" };
-        let mut request = self.http.request(
-            method.clone(),
-            format!("{}{path}{separator}{query}", self.origin),
-        );
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        if method == Method::PUT {
-            // 本文が空のPUTでもContent-Lengthを必須とするストレージがある。
-            request = request
-                .header(reqwest::header::CONTENT_LENGTH, body.len())
-                .body(body);
-        }
-
-        // URLのパスはタスク名等を復元できるObject Keyなので、エラーに残さない。
-        let transport = |source: reqwest::Error| Error::Transport {
-            operation,
-            source: source.without_url(),
+        let outgoing = Outgoing {
+            method,
+            url: format!("{}{path}{separator}{query}", self.origin),
+            headers,
+            body,
         };
-        let response = request.send().await.map_err(transport)?;
-        let status = response.status();
-        let body = response.bytes().await.map_err(transport)?.to_vec();
+        let (status, body) = self
+            .transport
+            .send(outgoing)
+            .await
+            .map_err(|source| Error::Transport { operation, source })?;
         if status.is_success() {
             Ok(body)
         } else {

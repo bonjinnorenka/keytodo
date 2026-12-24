@@ -160,6 +160,99 @@ async fn foreign_hosts_and_origins_are_refused() {
     assert_eq!(app.handle_request(browser).await.status, 403);
 }
 
+/// (HTTPステータス, JSON-RPCのエラーコード)
+async fn rejection(request: Request) -> (u16, Value) {
+    let response = offline_app().handle_request(request).await;
+    (response.status, body(&response)["error"]["code"].clone())
+}
+
+#[tokio::test]
+async fn headers_must_agree_with_the_body() {
+    let list = || request(LATEST, "tools/list", json!({}));
+    for (name, value) in [("Mcp-Method", "ping"), ("MCP-Protocol-Version", LEGACY)] {
+        let mut request = list();
+        request.headers.insert(name, value);
+        assert_eq!(rejection(request).await, (400, json!(-32020)), "{name}");
+    }
+    let mut missing = list();
+    missing.headers.remove("Mcp-Method");
+    assert_eq!(rejection(missing).await, (400, json!(-32020)));
+
+    let params = json!({ "name": "list_tasks", "arguments": {} });
+    let mut wrong_tool = request(LATEST, "tools/call", params);
+    wrong_tool.headers.insert("Mcp-Name", "get_task");
+    assert_eq!(rejection(wrong_tool).await, (400, json!(-32020)));
+
+    // initializeではMcp-Methodを省略できるが、矛盾する値は拒否する。
+    let initialize = || {
+        let mut request = request(LATEST, "initialize", json!({ "protocolVersion": LATEST }));
+        request.headers.remove("Mcp-Method");
+        request
+    };
+    assert_eq!(rejection(initialize()).await, (200, Value::Null));
+    let matching = initialize().with_header("Mcp-Method", "initialize");
+    assert_eq!(rejection(matching).await, (200, Value::Null));
+    let contradicting = initialize().with_header("Mcp-Method", "tools/call");
+    assert_eq!(rejection(contradicting).await, (400, json!(-32020)));
+}
+
+#[tokio::test]
+async fn null_params_are_treated_as_omitted() {
+    let with_params = |params: &str| {
+        request(LEGACY, "tools/list", json!({})).with_body(format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{params}}}"#
+        ))
+    };
+    assert_eq!(rejection(with_params("null")).await, (200, Value::Null));
+    assert_eq!(rejection(with_params("[]")).await, (400, json!(-32600)));
+}
+
+#[tokio::test]
+async fn protocol_errors_use_the_status_of_each_generation() {
+    let unknown = |version| request(version, "resources/list", json!({}));
+    assert_eq!(rejection(unknown(LEGACY)).await, (200, json!(-32601)));
+    assert_eq!(rejection(unknown(LATEST)).await, (404, json!(-32601)));
+
+    let future = request(
+        LEGACY,
+        "tools/list",
+        json!({
+            "_meta": { "io.modelcontextprotocol/protocolVersion": "2099-01-01" },
+        }),
+    )
+    .with_header("Mcp-Method", "tools/list");
+    let mut future = future;
+    future.headers.insert("MCP-Protocol-Version", "2099-01-01");
+    assert_eq!(rejection(future).await, (400, json!(-32022)));
+
+    let broken = request(LEGACY, "ping", json!({})).with_body("{");
+    assert_eq!(rejection(broken).await, (400, json!(-32700)));
+
+    let tool = request(LATEST, "tools/call", json!({ "name": "nope" }));
+    assert_eq!(rejection(tool).await, (200, json!(-32602)));
+}
+
+#[tokio::test]
+async fn server_discovery_and_notifications() {
+    let app = offline_app();
+    let response = app
+        .handle_request(request(LATEST, "server/discover", json!({})))
+        .await;
+    let result = body(&response)["result"].clone();
+    assert_eq!(result["resultType"], "complete");
+    assert!(
+        result["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(LATEST))
+    );
+
+    let notification = request(LEGACY, "ping", json!({}))
+        .with_body(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let response = app.handle_request(notification).await;
+    assert_eq!(response.status, 202);
+}
+
 #[tokio::test]
 async fn failures_are_reported_as_tool_errors() {
     let app = offline_app();
@@ -177,6 +270,15 @@ async fn failures_are_reported_as_tool_errors() {
         assert!(is_error);
         assert_eq!(content["error"]["code"], code, "{content}");
     }
+}
+
+#[tokio::test]
+async fn unknown_arguments_are_tool_errors() {
+    let params = json!({ "name": "get_task", "arguments": { "nope": 1 } });
+    let response = offline_app()
+        .handle_request(request(LATEST, "tools/call", params))
+        .await;
+    assert_eq!(body(&response)["result"]["isError"], true);
 }
 
 #[tokio::test]
@@ -202,6 +304,34 @@ async fn authentication_can_be_added_as_middleware() {
     assert_eq!(app.handle_request(list()).await.status, 401);
     let authorized = list().with_header("Authorization", "Bearer token");
     assert_eq!(app.handle_request(authorized).await.status, 200);
+}
+
+#[tokio::test]
+async fn tool_calls_finish_even_if_the_client_disconnects() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = RunBridge::builder()
+        .router(mcp_router(&s3_config(&endpoint)))
+        .build();
+    let params = json!({ "name": "create_task", "arguments": { "name": "a" } });
+    // ストレージが応答する前に、リクエストを処理するfutureを破棄する。
+    tokio::select! {
+        response = app.handle_request(request(LATEST, "tools/call", params)) => {
+            panic!("must still be waiting: {response:?}");
+        }
+        accepted = listener.accept() => {
+            let (mut stream, _) = accepted.unwrap();
+            let mut buffer = [0; 1024];
+            assert!(stream.read(&mut buffer).await.unwrap() > 0);
+            drop(app);
+            // Toolが実行中なら、ストレージへの接続は閉じられない。
+            let closed = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+                while stream.read(&mut buffer).await.unwrap() > 0 {}
+            });
+            assert!(closed.await.is_err(), "the tool call was cancelled");
+        }
+    }
 }
 
 #[tokio::test]

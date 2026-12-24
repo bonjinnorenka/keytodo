@@ -19,7 +19,7 @@ export KEYTODO_TIMEZONE=Asia/Tokyo
 cargo run --release -p keytodo-mcp
 ```
 
-MCPのエンドポイントは `http://localhost:8080/mcp` です。Streamable HTTPをセッションなしで提供し、MCP 2026-07-28とそれ以前のバージョンの両方に対応します。`GET /health` はプロセスの生存確認用で、ストレージには接続しません。
+MCPのエンドポイントは `http://localhost:8080/mcp` です。Streamable HTTPをセッションなしで提供し、MCP 2026-07-28とそれ以前のバージョンの両方に対応します。MCPの処理は[自前の小さな実装](crates/keytodo-mcp/src/protocol.rs)で、セッション、サーバーからの通知、ストリーミングには対応しません。`GET /health` はプロセスの生存確認用で、ストレージには接続しません。
 
 > [!WARNING]
 > v0.1には認証がありません。インターネットに直接公開せず、ローカルで使うか、Cloudflare Access等の認証の内側に置いてください。
@@ -49,6 +49,26 @@ MCPのエンドポイントは `http://localhost:8080/mcp` です。Streamable H
 ```bash
 cargo build --release -p keytodo-mcp --no-default-features --features lambda
 ```
+
+### Cloudflare Workers(実験的)
+
+[`crates/keytodo-worker`](crates/keytodo-worker) は、同じMCP Serverを `wasm32-unknown-unknown` でビルドしてWorkersで動かします。
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install worker-build --version 0.9.0 --locked
+cd crates/keytodo-worker
+# .dev.vars に KEYTODO_S3_ACCESS_KEY_ID と KEYTODO_S3_SECRET_ACCESS_KEY を書く
+npx wrangler@4 dev
+node verify/smoke.mjs http://localhost:8787  # 別のターミナルで実行
+```
+
+接続先は `wrangler.toml` の `[vars]` で指定します。デプロイする場合は、秘密の値を `wrangler secret put` で渡し、`KEYTODO_MCP_ALLOWED_HOSTS` に公開するホスト名を設定してください。認証がないため、`workers_dev = false` にしてあります。
+
+ネイティブ版との違いと制約は次の通りです。
+
+- 接続が切れても処理は `waitUntil` で継続しますが、Workersが打ち切るまでの猶予は約30秒です。
+- ローカルのworkerdでのみ確認しています。実環境へのデプロイとCPU時間の計測はしていません。
 
 ### Tool
 

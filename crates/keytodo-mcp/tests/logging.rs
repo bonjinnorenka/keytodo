@@ -84,6 +84,30 @@ async fn call(endpoint: &str, tool: &str, arguments: Value) -> Value {
     serde_json::from_slice(response.body.as_ref().unwrap()).unwrap()
 }
 
+async fn reject_foreign_sources() {
+    let credentials = Credentials {
+        access_key_id: "id".into(),
+        secret_access_key: "key".into(),
+        session_token: None,
+    };
+    let config = S3Config::new("http://127.0.0.1:1", "test", "bucket", credentials);
+    let http = HttpConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        allowed_hosts: vec!["localhost".into()],
+        allowed_origins: vec![],
+    };
+    let todo = KeyTodo::new(&config).unwrap();
+    let app = RunBridge::builder()
+        .router(router(todo, config.time_zone.clone(), &http))
+        .build();
+    let request = |host: &str| Request::new(Method::POST, "/mcp".into()).with_header("Host", host);
+    let host = app.handle_request(request("todo.example.com")).await;
+    let origin = request("localhost").with_header("Origin", "https://app.example.com");
+    let origin = app.handle_request(origin).await;
+    assert_eq!((host.status, origin.status), (403, 403));
+}
+
 #[tokio::test]
 async fn logs_and_responses_contain_no_task_content_or_credentials() {
     log::set_boxed_logger(Box::new(Capture(keytodo_mcp::logger("trace").build()))).unwrap();
@@ -123,7 +147,19 @@ async fn logs_and_responses_contain_no_task_content_or_credentials() {
         }
     }
 
+    reject_foreign_sources().await;
+
     let lines = std::mem::take(&mut *LINES.lock().unwrap());
+    // 許可の設定漏れに気付けるよう、拒否した値を残す。
+    for rejected in [
+        r#"Host "todo.example.com" is not allowed"#,
+        r#"Origin "https://app.example.com" is not allowed"#,
+    ] {
+        assert!(
+            lines.iter().any(|line| line.contains(rejected)),
+            "{rejected}"
+        );
+    }
     let failures = lines
         .iter()
         .filter(|line| line.contains("tool call failed"));

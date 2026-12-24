@@ -27,10 +27,10 @@ pub enum Error {
     },
 
     /// 通信エラー。リクエストがストレージ側で適用済みかどうかは不明。
-    #[error("request failed during {operation}: {}", with_causes(source))]
+    #[error("request failed during {operation}: {}", with_causes(source.as_ref()))]
     Transport {
         operation: &'static str,
-        source: reqwest::Error,
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
 
     /// ストレージの応答、または保存済みデータを解釈できない。
@@ -54,8 +54,8 @@ pub enum Error {
     },
 }
 
-/// reqwestのエラーは「接続拒否」等の根本原因を文言に含まないため、sourceをたどって連結する。
-fn with_causes(error: &reqwest::Error) -> String {
+/// HTTPクライアントのエラーは「接続拒否」等の根本原因を文言に含まないため、sourceをたどって連結する。
+fn with_causes(error: &(dyn std::error::Error + Send + Sync)) -> String {
     let mut message = error.to_string();
     let mut cause = std::error::Error::source(error);
     while let Some(error) = cause {

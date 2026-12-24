@@ -48,3 +48,14 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
       - run: ./scripts/test-storage.sh
+
+  # Workers版はwasm32でしか中身がコンパイルされない。
+  workers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: workers
+      - run: cargo clippy -p keytodo-worker --locked --target wasm32-unknown-unknown
