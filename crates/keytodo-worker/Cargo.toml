@@ -16,6 +16,7 @@ crate-type = ["cdylib"]
 
 # ネイティブでは空のライブラリになる。
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+futures-channel = "0.3"
 keytodo-core.workspace = true
 keytodo-mcp = { path = "../keytodo-mcp", default-features = false, features = ["cloudflare"] }
 log = "0.4"

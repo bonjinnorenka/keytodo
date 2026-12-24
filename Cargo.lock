@@ -1563,6 +1563,7 @@ dependencies = [
 name = "keytodo-worker"
 version = "0.1.0"
 dependencies = [
+ "futures-channel",
  "keytodo-core",
  "keytodo-mcp",
  "log",

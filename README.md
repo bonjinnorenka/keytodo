@@ -67,6 +67,7 @@ node verify/smoke.mjs http://localhost:8787  # 別のターミナルで実行
 
 ネイティブ版との違いと制約は次の通りです。
 
+- 接続が切れても処理は `waitUntil` で継続しますが、Workersが打ち切るまでの猶予は約30秒です。
 - ローカルのworkerdでのみ確認しています。実環境へのデプロイとCPU時間の計測はしていません。
 
 ### Tool

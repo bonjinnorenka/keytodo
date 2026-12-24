@@ -5,6 +5,7 @@
 
 use std::{cell::RefCell, sync::OnceLock};
 
+use futures_channel::oneshot;
 use keytodo_core::{Error, KeyTodo};
 use keytodo_mcp::{Config, router};
 use runbridge::RunBridge;
@@ -81,5 +82,30 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             }
         },
     };
-    runbridge::cloudflare::handle_fetch(app, req, env, ctx).await
+    handle_to_completion(app, req, env, ctx).await
+}
+
+/// 接続が切れるとWorkersはfetchの処理を打ち切る。移動や削除を途中で止めるとタスクが重複して
+/// 残るため、処理は `wait_until` に登録して最後まで実行し、応答だけをここで受け取る。
+async fn handle_to_completion(
+    app: &'static RunBridge,
+    req: Request,
+    env: Env,
+    ctx: Context,
+) -> Result<Response> {
+    let (context_tx, context_rx) = oneshot::channel();
+    let (response_tx, response_rx) = oneshot::channel();
+    ctx.wait_until(async move {
+        // `wait_until` が `ctx` を借用するため、RunBridgeに渡す `ctx` は後から受け取る。
+        let Ok(ctx) = context_rx.await else {
+            return;
+        };
+        let response = runbridge::cloudflare::handle_fetch(app, req, env, ctx).await;
+        // 切断済みなら受け取る側がいない。
+        let _ = response_tx.send(response);
+    });
+    let _ = context_tx.send(ctx);
+    response_rx
+        .await
+        .map_err(|_| worker::Error::RustError("request handling was aborted".into()))?
 }
