@@ -1,8 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/keytodo-core", "crates/keytodo-mcp"]
-# wasm32専用でrmcpにパッチを当てるため、独立したworkspaceにする。
-exclude = ["crates/keytodo-worker"]
+members = ["crates/keytodo-core", "crates/keytodo-mcp", "crates/keytodo-worker"]
 
 [workspace.package]
 version = "0.1.0"
@@ -22,3 +20,7 @@ tokio = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[profile.release]
+lto = true
+codegen-units = 1

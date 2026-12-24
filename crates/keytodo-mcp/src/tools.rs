@@ -1,19 +1,12 @@
 use jiff::{Timestamp, tz::TimeZone};
 use keytodo_core::{DueInput, Error, KeyTodo, NewTask, Status, Task, TaskId, TaskPatch};
-use rmcp::{
-    ServerHandler,
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig},
-    tool, tool_handler, tool_router,
-};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use schemars::{JsonSchema, generate::SchemaSettings};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 const DEFAULT_LIMIT: usize = 100;
 
-#[derive(Clone)]
-pub(crate) struct Server {
+pub(crate) struct Tools {
     todo: KeyTodo,
     time_zone: TimeZone,
 }
@@ -88,15 +81,83 @@ struct TaskView {
     updated_at: Option<String>,
 }
 
-#[tool_router]
-impl Server {
+impl Tools {
     pub fn new(todo: KeyTodo, time_zone: TimeZone) -> Self {
         Self { todo, time_zone }
     }
 
-    /// List tasks ordered by due date, without descriptions. Tasks with no due date come last.
-    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn list_tasks(&self, Parameters(params): Parameters<ListParams>) -> CallToolResult {
+    pub fn instructions(&self) -> String {
+        let zone = self.time_zone.iana_name().unwrap_or("UTC");
+        format!(
+            "Personal todo list. Dates without an offset are interpreted in {zone}. \
+             If a tool returns the error code partial_success, call it again with the same arguments."
+        )
+    }
+
+    /// `tools/list` の内容。
+    pub fn definitions(&self) -> Value {
+        let read = json!({ "readOnlyHint": true, "openWorldHint": false });
+        let write = |destructive: bool, idempotent: bool| {
+            json!({
+                "destructiveHint": destructive,
+                "idempotentHint": idempotent,
+                "openWorldHint": false,
+            })
+        };
+        json!([
+            definition::<IdParams>(
+                "complete_task",
+                "Mark a task as completed by moving it to the archive.",
+                write(false, true),
+            ),
+            definition::<CreateParams>(
+                "create_task",
+                "Create an active task. Calling this twice creates two tasks; if it fails with an unclear outcome, check list_tasks before retrying.",
+                write(false, false),
+            ),
+            definition::<IdParams>(
+                "delete_task",
+                "Permanently delete a task. This cannot be undone; to finish a task use complete_task. `deleted` is false if the task did not exist.",
+                write(true, true),
+            ),
+            definition::<IdParams>(
+                "get_task",
+                "Get one task including its description.",
+                read.clone()
+            ),
+            definition::<ListParams>(
+                "list_tasks",
+                "List tasks ordered by due date, without descriptions. Tasks with no due date come last.",
+                read,
+            ),
+            definition::<IdParams>(
+                "reopen_task",
+                "Reopen a completed task.",
+                write(false, true)
+            ),
+            definition::<UpdateParams>(
+                "update_task",
+                "Change the given fields of a task. Omitted fields keep their values.",
+                write(true, true),
+            ),
+        ])
+    }
+
+    /// `tools/call` の結果。存在しないToolならNone。
+    pub async fn call(&self, name: &str, arguments: Value) -> Option<Value> {
+        Some(match name {
+            "complete_task" => run(arguments, |params| self.complete_task(params)).await,
+            "create_task" => run(arguments, |params| self.create_task(params)).await,
+            "delete_task" => run(arguments, |params| self.delete_task(params)).await,
+            "get_task" => run(arguments, |params| self.get_task(params)).await,
+            "list_tasks" => run(arguments, |params| self.list_tasks(params)).await,
+            "reopen_task" => run(arguments, |params| self.reopen_task(params)).await,
+            "update_task" => run(arguments, |params| self.update_task(params)).await,
+            _ => return None,
+        })
+    }
+
+    async fn list_tasks(&self, params: ListParams) -> Value {
         let status = match params.status.unwrap_or_default() {
             StatusFilter::Active => Some(Status::Active),
             StatusFilter::Archive => Some(Status::Archive),
@@ -123,9 +184,7 @@ impl Server {
         self.respond(result)
     }
 
-    /// Get one task including its description.
-    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
-    async fn get_task(&self, Parameters(params): Parameters<IdParams>) -> CallToolResult {
+    async fn get_task(&self, params: IdParams) -> Value {
         let result = async {
             let detail = self.todo.get(params.id.parse()?).await?;
             Ok(json!({
@@ -136,13 +195,7 @@ impl Server {
         self.respond(result.await)
     }
 
-    /// Create an active task. Calling this twice creates two tasks; if it fails with an unclear outcome, check list_tasks before retrying.
-    #[tool(annotations(
-        destructive_hint = false,
-        idempotent_hint = false,
-        open_world_hint = false
-    ))]
-    async fn create_task(&self, Parameters(params): Parameters<CreateParams>) -> CallToolResult {
+    async fn create_task(&self, params: CreateParams) -> Value {
         let result = async {
             let task = NewTask {
                 name: params.name,
@@ -156,13 +209,7 @@ impl Server {
         self.respond_task(result.await)
     }
 
-    /// Change the given fields of a task. Omitted fields keep their values.
-    #[tool(annotations(
-        destructive_hint = true,
-        idempotent_hint = true,
-        open_world_hint = false
-    ))]
-    async fn update_task(&self, Parameters(params): Parameters<UpdateParams>) -> CallToolResult {
+    async fn update_task(&self, params: UpdateParams) -> Value {
         let result = async {
             let id: TaskId = params.id.parse()?;
             let due = match params.due {
@@ -182,44 +229,24 @@ impl Server {
         self.respond_task(result.await)
     }
 
-    /// Mark a task as completed by moving it to the archive.
-    #[tool(annotations(
-        destructive_hint = false,
-        idempotent_hint = true,
-        open_world_hint = false
-    ))]
-    async fn complete_task(&self, Parameters(params): Parameters<IdParams>) -> CallToolResult {
+    async fn complete_task(&self, params: IdParams) -> Value {
         let result = async { self.todo.complete(params.id.parse()?).await };
         self.respond_task(result.await)
     }
 
-    /// Reopen a completed task.
-    #[tool(annotations(
-        destructive_hint = false,
-        idempotent_hint = true,
-        open_world_hint = false
-    ))]
-    async fn reopen_task(&self, Parameters(params): Parameters<IdParams>) -> CallToolResult {
+    async fn reopen_task(&self, params: IdParams) -> Value {
         let result = async { self.todo.reopen(params.id.parse()?).await };
         self.respond_task(result.await)
     }
 
-    /// Permanently delete a task. This cannot be undone; to finish a task use complete_task. `deleted` is false if the task did not exist.
-    #[tool(annotations(
-        destructive_hint = true,
-        idempotent_hint = true,
-        open_world_hint = false
-    ))]
-    async fn delete_task(&self, Parameters(params): Parameters<IdParams>) -> CallToolResult {
+    async fn delete_task(&self, params: IdParams) -> Value {
         let result = async {
             let deleted = self.todo.delete(params.id.parse()?).await?;
             Ok(json!({ "deleted": deleted }))
         };
         self.respond(result.await)
     }
-}
 
-impl Server {
     fn view(&self, task: Task) -> TaskView {
         TaskView {
             id: task.id.to_string(),
@@ -238,14 +265,14 @@ impl Server {
         time.display_with_offset(offset).to_string()
     }
 
-    fn respond_task(&self, result: Result<Task, Error>) -> CallToolResult {
+    fn respond_task(&self, result: Result<Task, Error>) -> Value {
         self.respond(result.map(|task| json!({ "task": self.view(task) })))
     }
 
     /// 失敗はモデルが読んで対処できるよう、プロトコルエラーではなくToolのエラーとして返す。
-    fn respond(&self, result: Result<Value, Error>) -> CallToolResult {
+    fn respond(&self, result: Result<Value, Error>) -> Value {
         let error = match result {
-            Ok(value) => return CallToolResult::structured(value),
+            Ok(value) => return tool_result(value, false),
             Err(error) => error,
         };
         let code = match &error {
@@ -270,7 +297,7 @@ impl Server {
         {
             body["task"] = json!(self.view(*task));
         }
-        CallToolResult::structured_error(body)
+        tool_result(body, true)
     }
 }
 
@@ -302,17 +329,39 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
-#[tool_handler]
-impl ServerHandler for Server {
-    fn get_info(&self) -> ServerConfig {
-        let zone = self.time_zone.iana_name().unwrap_or("UTC");
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("keytodo", env!("CARGO_PKG_VERSION")))
-            .with_instructions(format!(
-                "Personal todo list. Dates without an offset are interpreted in {zone}. \
-                 If a tool returns the error code partial_success, call it again with the same arguments."
-            ))
+fn definition<T: JsonSchema>(name: &str, description: &str, annotations: Value) -> Value {
+    let mut schema = SchemaSettings::draft2020_12()
+        .into_generator()
+        .into_root_schema_for::<T>();
+    schema.remove("title");
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": schema,
+        "annotations": annotations,
+    })
+}
+
+/// 引数を解釈してToolを実行する。解釈できない場合もモデルが直せるようToolのエラーにする。
+async fn run<T: DeserializeOwned, F: Future<Output = Value>>(
+    arguments: Value,
+    tool: impl FnOnce(T) -> F,
+) -> Value {
+    match serde_json::from_value(arguments) {
+        Ok(params) => tool(params).await,
+        Err(e) => {
+            let text = format!("failed to deserialize parameters: {e}");
+            json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+        }
     }
+}
+
+fn tool_result(value: Value, is_error: bool) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": value.to_string() }],
+        "structuredContent": value,
+        "isError": is_error,
+    })
 }
 
 #[cfg(test)]

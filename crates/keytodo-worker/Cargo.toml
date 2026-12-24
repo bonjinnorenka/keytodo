@@ -1,34 +1,23 @@
 [package]
 name = "keytodo-worker"
 description = "Cloudflare Workersで動作するKeyTodoのMCP Server(実験的)"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.95"
-license = "MIT"
-repository = "https://github.com/bonjinnorenka/keytodo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish = false
 
-[workspace]
-
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 [lib]
 crate-type = ["cdylib"]
 
 # ネイティブでは空のライブラリになる。
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-keytodo-core = { path = "../keytodo-core" }
+keytodo-core.workspace = true
 keytodo-mcp = { path = "../keytodo-mcp", default-features = false, features = ["cloudflare"] }
 log = "0.4"
-# パッチを当てる版に固定する。更新するときは prepare-rmcp.sh とパッチも合わせる。
-rmcp = { version = "=3.17.0", default-features = false }
 runbridge = { git = "https://github.com/bonjinnorenka/runbridge", rev = "297092e1a420dd190f60a7f757c4ae735cf731c8" }
 worker = "0.9"
-
-[patch.crates-io]
-rmcp = { path = "vendor/rmcp" }
-
-[profile.release]
-lto = true
-codegen-units = 1

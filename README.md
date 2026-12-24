@@ -19,7 +19,7 @@ export KEYTODO_TIMEZONE=Asia/Tokyo
 cargo run --release -p keytodo-mcp
 ```
 
-MCPのエンドポイントは `http://localhost:8080/mcp` です。Streamable HTTPをセッションなしで提供し、MCP 2026-07-28とそれ以前のバージョンの両方に対応します。`GET /health` はプロセスの生存確認用で、ストレージには接続しません。
+MCPのエンドポイントは `http://localhost:8080/mcp` です。Streamable HTTPをセッションなしで提供し、MCP 2026-07-28とそれ以前のバージョンの両方に対応します。MCPの処理は[自前の小さな実装](crates/keytodo-mcp/src/protocol.rs)で、セッション、サーバーからの通知、ストリーミングには対応しません。`GET /health` はプロセスの生存確認用で、ストレージには接続しません。
 
 > [!WARNING]
 > v0.1には認証がありません。インターネットに直接公開せず、ローカルで使うか、Cloudflare Access等の認証の内側に置いてください。
@@ -67,8 +67,6 @@ node verify/smoke.mjs http://localhost:8787  # 別のターミナルで実行
 
 ネイティブ版との違いと制約は次の通りです。
 
-- rmcpは `tokio::spawn` と `Instant::now()` を使い、そのままではWorkersで動きません。前者はリクエストごとのランタイム([`driver.rs`](crates/keytodo-mcp/src/driver.rs))で、後者は[パッチ](crates/keytodo-worker/rmcp-wasm32.patch)で回避しています。パッチはビルド時に `prepare-rmcp.sh` が当てます。
-- ストレージの応答は最大10ms間隔で確認するため、その分の遅延が加わります。
 - `fetch` はリダイレクトに追従します(ネイティブ版は追従しません)。エンドポイントにはリダイレクトしないURLを指定してください。
 - ローカルのworkerdでのみ確認しています。実環境へのデプロイとCPU時間の計測はしていません。
 

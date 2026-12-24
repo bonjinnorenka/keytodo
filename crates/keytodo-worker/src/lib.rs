@@ -15,13 +15,7 @@ struct ConsoleLogger;
 
 impl log::Log for ConsoleLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        // rmcpは詳細なログにToolの引数(タスクの内容)をそのまま出力する。
-        metadata.level()
-            <= if metadata.target().starts_with("rmcp") {
-                log::Level::Warn
-            } else {
-                log::Level::Info
-            }
+        metadata.level() <= log::Level::Info
     }
 
     fn log(&self, record: &log::Record) {

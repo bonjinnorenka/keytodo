@@ -49,18 +49,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: ./scripts/test-storage.sh
 
-  # Workers版は独立したworkspaceなので、個別にビルドを確認する。
+  # Workers版はwasm32でしか中身がコンパイルされない。
   workers:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown && rustup default stable
+      - run: rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown && rustup default stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/keytodo-worker
-      - run: ./prepare-rmcp.sh
-        working-directory: crates/keytodo-worker
-      - run: cargo fmt --check
-        working-directory: crates/keytodo-worker
-      - run: cargo clippy --locked --target wasm32-unknown-unknown
-        working-directory: crates/keytodo-worker
+          key: workers
+      - run: cargo clippy -p keytodo-worker --locked --target wasm32-unknown-unknown
