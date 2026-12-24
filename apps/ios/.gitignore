@@ -1,0 +1,11 @@
+# Xcode
+KeyTodo.xcodeproj/
+xcuserdata/
+*.xcuserstate
+
+# Rust / FFI ビルド成果物 (scripts/build-ffi.sh で再生成)
+ffi/target/
+KeyTodoFFI.xcframework/
+
+# macOS
+.DS_Store

@@ -1,0 +1,32 @@
+name: KeyTodo
+options:
+  bundleIdPrefix: app.keytodo
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+targets:
+  KeyTodo:
+    type: application
+    platform: iOS
+    sources:
+      - path: KeyTodo
+      - path: Generated/keytodo.swift
+    dependencies:
+      - framework: KeyTodoFFI.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.keytodo
+        PRODUCT_NAME: KeyTodo
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: KeyTodo/KeyTodo-Bridging-Header.h
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Generated"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: 876BZJ4KYY
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
