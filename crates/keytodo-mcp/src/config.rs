@@ -77,10 +77,14 @@ impl fmt::Debug for Token {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
+        // 読めない値を未設定とみなすと、認証なしで起動してしまう。
+        if let Err(std::env::VarError::NotUnicode(_)) = std::env::var("KEYTODO_MCP_TOKEN") {
+            return Err(Error::Config("KEYTODO_MCP_TOKEN must be ASCII".into()));
+        }
         Self::from_lookup(|name| std::env::var(name).ok())
     }
 
-    /// 空文字列は未設定として扱う。
+    /// 空文字列は未設定として扱う。ただし `KEYTODO_MCP_TOKEN` の空文字列はエラーにする。
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let get = |name: &str| lookup(name).filter(|value| !value.is_empty());
         let require =
@@ -130,7 +134,8 @@ impl Config {
                 port: number("PORT", &get("PORT").unwrap_or_else(|| "8080".into()))?,
                 allowed_hosts: list("KEYTODO_MCP_ALLOWED_HOSTS", "localhost,127.0.0.1,::1"),
                 allowed_origins: list("KEYTODO_MCP_ALLOWED_ORIGINS", ""),
-                token: get("KEYTODO_MCP_TOKEN").map(Token::new).transpose()?,
+                // 空の指定は設定ミスとみなし、認証なしにはしない。
+                token: lookup("KEYTODO_MCP_TOKEN").map(Token::new).transpose()?,
                 allow_unauthenticated: match get("KEYTODO_MCP_ALLOW_UNAUTHENTICATED").as_deref() {
                     None | Some("false") => false,
                     Some("true") => true,
@@ -238,6 +243,7 @@ mod tests {
             ("KEYTODO_S3_COPY_MODE", "maybe"),
             ("KEYTODO_TIMEZONE", "Mars/Olympus"),
             ("PORT", "http"),
+            ("KEYTODO_MCP_TOKEN", ""),
             ("KEYTODO_MCP_TOKEN", "too-short"),
             ("KEYTODO_MCP_TOKEN", "0123456789abcdef 0123456789abcdef"),
             ("KEYTODO_MCP_ALLOW_UNAUTHENTICATED", "yes"),

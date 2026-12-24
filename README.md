@@ -39,7 +39,7 @@ MCPのエンドポイントは `http://localhost:8080/mcp` です。Streamable H
 | `KEYTODO_S3_COPY_MODE` | `auto` | `auto`: COPY非対応ならGET・PUTで代替、`native`: COPYのみ、`get-put`: 常にGET・PUT |
 | `KEYTODO_S3_TIMEOUT_SECONDS` | `30` | 1リクエストあたり |
 | `KEYTODO_TIMEZONE` | `UTC` | 日付のみの期限(23:59)やオフセットなしの日時を解釈するIANAタイムゾーン |
-| `KEYTODO_MCP_TOKEN` | なし | 設定すると `/mcp` に `Authorization: Bearer <token>` を要求する。空白を含まない32文字以上のASCII(`openssl rand -hex 32` で生成) |
+| `KEYTODO_MCP_TOKEN` | なし | 設定すると `/mcp` に `Authorization: Bearer <token>` を要求する。空白を含まない32文字以上のASCII(`openssl rand -hex 32` で生成)。空文字列はエラー |
 | `KEYTODO_MCP_ALLOW_UNAUTHENTICATED` | `false` | Workers版をトークンなしで動かす場合に `true`。すべてのリクエストを別の仕組みで認証するときだけ使う |
 | `KEYTODO_MCP_HOST` | `127.0.0.1` | 待ち受けアドレス。コンテナでは `0.0.0.0` |
 | `PORT` | `8080` | |
@@ -95,7 +95,10 @@ KEYTODO_MCP_TOKEN=... node verify/smoke.mjs http://localhost:8787  # 別のタ�
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --target wasm32-unknown-unknown && . "$HOME/.cargo/env" && cargo install worker-build --version 0.9.0 --locked && npx wrangler@4 deploy
 ```
 
-MCPクライアントには `https://<ホスト名>/mcp` と `Authorization: Bearer <token>` ヘッダーを設定します。ヘッダーを指定できないクライアントから使う場合は、トークンの代わりにCloudflare AccessのManaged OAuthで保護し、`KEYTODO_MCP_ALLOW_UNAUTHENTICATED=true` を指定します。Accessを先に設定し、すべての公開URLが保護されることを確認してください。
+MCPクライアントには `https://<ホスト名>/mcp` と `Authorization: Bearer <token>` ヘッダーを設定します。ヘッダーを指定できないクライアントから使う場合は、トークンの代わりにCloudflare AccessのManaged OAuthで保護し、`KEYTODO_MCP_ALLOW_UNAUTHENTICATED=true` を指定します。この構成では、Worker単位のAccess(workers.devと独自ドメインの両方が対象)で保護してください。
+
+> [!CAUTION]
+> ホスト名単位のAccessで独自ドメインだけを保護する場合は、`wrangler.toml` を `workers_dev = false` に変更してください。ダッシュボードでworkers.devを無効にしても、次のデプロイで再び有効になります。
 
 ネイティブ版との違いと制約は次の通りです。
 
