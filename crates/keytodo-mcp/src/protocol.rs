@@ -16,7 +16,7 @@ use http::{Uri, uri::Authority};
 use runbridge::{Error, Handler, Request, Response};
 use serde_json::{Map, Value, json};
 
-use crate::{HttpConfig, tools::Tools};
+use crate::{HttpConfig, Token, tools::Tools};
 
 const MODERN: &str = "2026-07-28";
 const LATEST_LEGACY: &str = "2025-11-25";
@@ -46,6 +46,7 @@ pub(crate) struct McpHandler {
     tools: Arc<Tools>,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
+    token: Option<Token>,
 }
 
 /// JSON-RPCのエラー応答。
@@ -84,12 +85,14 @@ impl McpHandler {
             tools: Arc::new(tools),
             allowed_hosts: http.allowed_hosts.clone(),
             allowed_origins: http.allowed_origins.clone(),
+            token: http.token.clone(),
         }
     }
 
     /// `Err` は本文を解釈する前に拒否した応答。
     async fn respond(&self, request: Request) -> Result<Response, Response> {
         self.check_source(&request)?;
+        self.check_token(&request)?;
         check_media_types(&request)?;
 
         let body = request.body.as_deref().unwrap_or_default();
@@ -169,6 +172,23 @@ impl McpHandler {
             ));
         }
         Ok(())
+    }
+
+    fn check_token(&self, request: &Request) -> Result<(), Response> {
+        let Some(token) = &self.token else {
+            return Ok(());
+        };
+        let authorized = request
+            .header("authorization")
+            .and_then(|value| value.split_once(' '))
+            .is_some_and(|(scheme, value)| {
+                scheme.eq_ignore_ascii_case("bearer") && token.matches(value.trim())
+            });
+        if authorized {
+            return Ok(());
+        }
+        log::warn!("rejected request: missing or invalid bearer token");
+        Err(text_response(401, "Unauthorized").with_header("WWW-Authenticate", "Bearer"))
     }
 
     async fn dispatch(

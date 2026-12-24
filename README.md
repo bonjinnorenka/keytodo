@@ -22,7 +22,7 @@ cargo run --release -p keytodo-mcp
 MCPのエンドポイントは `http://localhost:8080/mcp` です。Streamable HTTPをセッションなしで提供し、MCP 2026-07-28とそれ以前のバージョンの両方に対応します。MCPの処理は[自前の小さな実装](crates/keytodo-mcp/src/protocol.rs)で、セッション、サーバーからの通知、ストリーミングには対応しません。`GET /health` はプロセスの生存確認用で、ストレージには接続しません。
 
 > [!WARNING]
-> v0.1には認証がありません。インターネットに直接公開せず、ローカルで使うか、Cloudflare Access等の認証の内側に置いてください。
+> `KEYTODO_MCP_TOKEN` を設定しない場合、認証はありません。インターネットに公開するときはトークンを設定するか、Cloudflare Access等の認証の内側に置いてください(Workers版はどちらの指定もないと動きません)。
 
 ### 設定
 
@@ -39,6 +39,8 @@ MCPのエンドポイントは `http://localhost:8080/mcp` です。Streamable H
 | `KEYTODO_S3_COPY_MODE` | `auto` | `auto`: COPY非対応ならGET・PUTで代替、`native`: COPYのみ、`get-put`: 常にGET・PUT |
 | `KEYTODO_S3_TIMEOUT_SECONDS` | `30` | 1リクエストあたり |
 | `KEYTODO_TIMEZONE` | `UTC` | 日付のみの期限(23:59)やオフセットなしの日時を解釈するIANAタイムゾーン |
+| `KEYTODO_MCP_TOKEN` | なし | 設定すると `/mcp` に `Authorization: Bearer <token>` を要求する。空白を含まない32文字以上のASCII(`openssl rand -hex 32` で生成) |
+| `KEYTODO_MCP_ALLOW_UNAUTHENTICATED` | `false` | Workers版をトークンなしで動かす場合に `true`。すべてのリクエストを別の仕組みで認証するときだけ使う |
 | `KEYTODO_MCP_HOST` | `127.0.0.1` | 待ち受けアドレス。コンテナでは `0.0.0.0` |
 | `PORT` | `8080` | |
 | `KEYTODO_MCP_ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | 受け付けるHostヘッダー(カンマ区切り)。別のホスト名で公開する場合に設定する。`*` は検証しない |
@@ -50,6 +52,8 @@ MCPのエンドポイントは `http://localhost:8080/mcp` です。Streamable H
 cargo build --release -p keytodo-mcp --no-default-features --features lambda
 ```
 
+Apacheで動かすCGIは、`CGIPassAuth On` を指定しないと `Authorization` ヘッダーが渡されません。
+
 ### Cloudflare Workers(実験的)
 
 [`crates/keytodo-worker`](crates/keytodo-worker) は、同じMCP Serverを `wasm32-unknown-unknown` でビルドしてWorkersで動かします。
@@ -58,12 +62,40 @@ cargo build --release -p keytodo-mcp --no-default-features --features lambda
 rustup target add wasm32-unknown-unknown
 cargo install worker-build --version 0.9.0 --locked
 cd crates/keytodo-worker
-# .dev.vars に KEYTODO_S3_ACCESS_KEY_ID と KEYTODO_S3_SECRET_ACCESS_KEY を書く
+# .dev.vars に下の「Workersの変数とSecret」を書く
 npx wrangler@4 dev
-node verify/smoke.mjs http://localhost:8787  # 別のターミナルで実行
+KEYTODO_MCP_TOKEN=... node verify/smoke.mjs http://localhost:8787  # 別のターミナルで実行
 ```
 
-接続先は `wrangler.toml` の `[vars]` で指定します。デプロイする場合は、秘密の値を `wrangler secret put` で渡し、`KEYTODO_MCP_ALLOWED_HOSTS` に公開するホスト名を設定してください。認証がないため、`workers_dev = false` にしてあります。
+#### Workersの変数とSecret
+
+個人の値はリポジトリに置きません。ローカルでは `.dev.vars`、本番ではダッシュボードのWorkerの「Settings > Variables and Secrets」で設定します。
+
+| 名前 | 種類 | R2を使う場合の値 |
+| --- | --- | --- |
+| `KEYTODO_S3_ENDPOINT` | Text | `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` |
+| `KEYTODO_S3_REGION` | Text | `auto` |
+| `KEYTODO_S3_BUCKET` | Text | バケット名 |
+| `KEYTODO_S3_ACCESS_KEY_ID` | Secret | R2のAPIトークン(対象バケットのObject Read & Write)のアクセスキーID |
+| `KEYTODO_S3_SECRET_ACCESS_KEY` | Secret | 同じくシークレットアクセスキー |
+| `KEYTODO_MCP_TOKEN` | Secret | `openssl rand -hex 32` の出力 |
+| `KEYTODO_MCP_ALLOWED_HOSTS` | Text | 公開するホスト名(例: `keytodo.<subdomain>.workers.dev`) |
+| `KEYTODO_TIMEZONE` | Text | 任意(例: `Asia/Tokyo`) |
+
+#### Workers Buildsでのデプロイ
+
+1. R2のバケットとAPIトークンを作ります。
+2. Workers & PagesでリポジトリをWorker名 `keytodo` として接続し、次のように設定します。
+   - Root directory: `crates/keytodo-worker`
+   - Build command: 空
+   - Deploy command: 下の1行(ビルドイメージの一覧にRustがないため、ここで導入します)
+3. デプロイ後に、上の変数とSecretを設定します。設定が揃うまでは、リクエストはエラーになります。
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --target wasm32-unknown-unknown && . "$HOME/.cargo/env" && cargo install worker-build --version 0.9.0 --locked && npx wrangler@4 deploy
+```
+
+MCPクライアントには `https://<ホスト名>/mcp` と `Authorization: Bearer <token>` ヘッダーを設定します。ヘッダーを指定できないクライアントから使う場合は、トークンの代わりにCloudflare AccessのManaged OAuthで保護し、`KEYTODO_MCP_ALLOW_UNAUTHENTICATED=true` を指定します。Accessを先に設定し、すべての公開URLが保護されることを確認してください。
 
 ネイティブ版との違いと制約は次の通りです。
 

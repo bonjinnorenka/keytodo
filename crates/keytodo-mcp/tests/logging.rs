@@ -64,6 +64,8 @@ async fn call(endpoint: &str, tool: &str, arguments: Value) -> Value {
         port: 0,
         allowed_hosts: vec!["localhost".into()],
         allowed_origins: vec![],
+        token: None,
+        allow_unauthenticated: false,
     };
     let todo = KeyTodo::new(&config).unwrap();
     let app = RunBridge::builder()
@@ -96,6 +98,8 @@ async fn reject_foreign_sources() {
         port: 0,
         allowed_hosts: vec!["localhost".into()],
         allowed_origins: vec![],
+        token: None,
+        allow_unauthenticated: false,
     };
     let todo = KeyTodo::new(&config).unwrap();
     let app = RunBridge::builder()

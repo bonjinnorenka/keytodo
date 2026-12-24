@@ -1,9 +1,10 @@
 // 起動中のサーバー(wrangler dev またはネイティブ)にMCPの全Toolを実行して確認する。
-//   node verify/smoke.mjs http://localhost:8787
+//   KEYTODO_MCP_TOKEN=... node verify/smoke.mjs http://localhost:8787
 // ストレージに wasm- で始まるタスクを作成し、最後に削除する。
 import assert from 'node:assert/strict';
 
 const base = process.argv[2] ?? 'http://localhost:8787';
+const token = process.env.KEYTODO_MCP_TOKEN;
 const meta = {
   'io.modelcontextprotocol/protocolVersion': '2026-07-28',
   'io.modelcontextprotocol/clientCapabilities': {},
@@ -13,6 +14,7 @@ let id = 0;
 
 async function rpc(method, params = {}, { legacy = false } = {}) {
   const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
+  if (token) headers.authorization = `Bearer ${token}`;
   if (!legacy) {
     headers['mcp-protocol-version'] = '2026-07-28';
     headers['mcp-method'] = method;

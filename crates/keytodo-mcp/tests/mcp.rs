@@ -1,7 +1,7 @@
 //! RunBridge経由でMCPのリクエストを処理するテスト。
 
 use keytodo_core::{Credentials, KeyTodo, S3Config};
-use keytodo_mcp::{HttpConfig, router};
+use keytodo_mcp::{HttpConfig, Token, router};
 use runbridge::{Error, Method, Middleware, Next, Request, Response, RunBridge};
 use serde_json::{Value, json};
 
@@ -25,6 +25,8 @@ fn mcp_router(config: &S3Config) -> runbridge::Router {
         port: 0,
         allowed_hosts: vec!["localhost".into()],
         allowed_origins: vec![],
+        token: None,
+        allow_unauthenticated: false,
     };
     router(
         KeyTodo::new(config).unwrap(),
@@ -279,6 +281,50 @@ async fn unknown_arguments_are_tool_errors() {
         .handle_request(request(LATEST, "tools/call", params))
         .await;
     assert_eq!(body(&response)["result"]["isError"], true);
+}
+
+#[tokio::test]
+async fn configured_token_is_required_for_mcp_only() {
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    let config = s3_config("http://127.0.0.1:1");
+    let http = HttpConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        allowed_hosts: vec!["localhost".into()],
+        allowed_origins: vec![],
+        token: Some(Token::new(TOKEN).unwrap()),
+        allow_unauthenticated: false,
+    };
+    let app = RunBridge::builder()
+        .router(router(
+            KeyTodo::new(&config).unwrap(),
+            config.time_zone.clone(),
+            &http,
+        ))
+        .build();
+    let list = || request(LATEST, "tools/list", json!({}));
+
+    for header in [
+        None,
+        Some(TOKEN.to_string()),
+        Some(format!("Basic {TOKEN}")),
+        Some(format!("Bearer {TOKEN}x")),
+        Some(format!("Bearer {}", &TOKEN[1..])),
+        Some("Bearer ".to_string()),
+    ] {
+        let mut request = list();
+        if let Some(header) = &header {
+            request = request.with_header("Authorization", header);
+        }
+        let response = app.handle_request(request).await;
+        assert_eq!(response.status, 401, "{header:?}");
+    }
+    for scheme in ["Bearer", "bearer"] {
+        let request = list().with_header("Authorization", format!("{scheme} {TOKEN}"));
+        assert_eq!(app.handle_request(request).await.status, 200);
+    }
+    let health = Request::new(Method::GET, "/health".into());
+    assert_eq!(app.handle_request(health).await.status, 200);
 }
 
 #[tokio::test]
