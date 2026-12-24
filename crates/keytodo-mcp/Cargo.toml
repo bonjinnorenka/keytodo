@@ -16,21 +16,30 @@ default = ["cloud_run"]
 cloud_run = ["runbridge/cloud_run"]
 lambda = ["runbridge/lambda"]
 cgi = ["runbridge/cgi"]
+cloudflare = ["runbridge/cloudflare"]
 
 [dependencies]
 async-trait = "0.1"
-env_logger = "0.11"
 http = "1"
 http-body-util = "0.1"
 jiff.workspace = true
 keytodo-core.workspace = true
 log = "0.4"
 rmcp = { version = "3.17", default-features = false, features = ["base64", "macros", "server", "transport-streamable-http-server"] }
-runbridge = { git = "https://github.com/bonjinnorenka/runbridge", rev = "8e976b82ed081710b3f8c3777f90c27bf23561b9" }
+runbridge = { git = "https://github.com/bonjinnorenka/runbridge", rev = "297092e1a420dd190f60a7f757c4ae735cf731c8" }
 schemars = "1"
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+env_logger = "0.11"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+send_wrapper = { version = "0.6", features = ["futures"] }
+uuid = { version = "1", features = ["js"] }
+tokio = { workspace = true, features = ["rt"] }
+worker = "0.9"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "net", "time"] }

@@ -33,7 +33,12 @@ impl Handler for McpHandler {
             .body(Full::new(request.body.unwrap_or_default()))
             .map_err(|e| Error::InvalidHeader(e.to_string()))?;
 
-        let (parts, body) = self.service.handle(request).await.into_parts();
+        let service = self.service.clone();
+        let response = async move { service.handle(request).await };
+        // rmcpはtokio::spawnするため、Workersではランタイムを自前で回す。
+        #[cfg(target_arch = "wasm32")]
+        let response = send_wrapper::SendWrapper::new(crate::driver::drive(response));
+        let (parts, body) = response.await.into_parts();
         let mut response = Response::new(parts.status.as_u16());
         for (name, value) in &parts.headers {
             let value = value
@@ -41,6 +46,7 @@ impl Handler for McpHandler {
                 .map_err(|e| Error::InternalServerError(e.to_string()))?;
             response = response.append_header(name.as_str(), value);
         }
+        // json_responseかつステートレスなので、本文は生成済みでspawnに依存しない。
         let body = match body.collect().await {
             Ok(body) => body.to_bytes(),
             Err(never) => match never {},

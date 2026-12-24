@@ -5,6 +5,8 @@
 
 mod bridge;
 mod config;
+#[cfg(target_arch = "wasm32")]
+mod driver;
 mod tools;
 
 use std::sync::Arc;
@@ -53,6 +55,7 @@ pub fn router(todo: KeyTodo, time_zone: jiff::tz::TimeZone, http: &HttpConfig) -
 }
 
 /// `filter` (RUST_LOGと同じ書式)に従うロガーを作る。
+#[cfg(not(target_arch = "wasm32"))]
 pub fn logger(filter: &str) -> env_logger::Builder {
     let mut builder = env_logger::Builder::new();
     // rmcpは詳細なログにToolの引数(タスクの内容)をそのまま出力する。

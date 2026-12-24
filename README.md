@@ -50,6 +50,28 @@ MCPのエンドポイントは `http://localhost:8080/mcp` です。Streamable H
 cargo build --release -p keytodo-mcp --no-default-features --features lambda
 ```
 
+### Cloudflare Workers(実験的)
+
+[`crates/keytodo-worker`](crates/keytodo-worker) は、同じMCP Serverを `wasm32-unknown-unknown` でビルドしてWorkersで動かします。
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install worker-build --version 0.9.0 --locked
+cd crates/keytodo-worker
+# .dev.vars に KEYTODO_S3_ACCESS_KEY_ID と KEYTODO_S3_SECRET_ACCESS_KEY を書く
+npx wrangler@4 dev
+node verify/smoke.mjs http://localhost:8787  # 別のターミナルで実行
+```
+
+接続先は `wrangler.toml` の `[vars]` で指定します。デプロイする場合は、秘密の値を `wrangler secret put` で渡し、`KEYTODO_MCP_ALLOWED_HOSTS` に公開するホスト名を設定してください。認証がないため、`workers_dev = false` にしてあります。
+
+ネイティブ版との違いと制約は次の通りです。
+
+- rmcpは `tokio::spawn` と `Instant::now()` を使い、そのままではWorkersで動きません。前者はリクエストごとのランタイム([`driver.rs`](crates/keytodo-mcp/src/driver.rs))で、後者は[パッチ](crates/keytodo-worker/rmcp-wasm32.patch)で回避しています。パッチはビルド時に `prepare-rmcp.sh` が当てます。
+- ストレージの応答は最大10ms間隔で確認するため、その分の遅延が加わります。
+- `fetch` はリダイレクトに追従します(ネイティブ版は追従しません)。エンドポイントにはリダイレクトしないURLを指定してください。
+- ローカルのworkerdでのみ確認しています。実環境へのデプロイとCPU時間の計測はしていません。
+
 ### Tool
 
 `list_tasks`、`get_task`、`create_task`、`update_task`、`complete_task`、`reopen_task`、`delete_task`

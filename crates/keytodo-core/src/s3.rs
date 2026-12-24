@@ -32,6 +32,8 @@ pub(crate) struct S3Client {
     credentials: Credentials,
     copy_mode: CopyMode,
     list_page_size: Option<u16>,
+    #[cfg(target_arch = "wasm32")]
+    timeout: std::time::Duration,
 }
 
 pub(crate) enum CopyOutcome {
@@ -93,9 +95,13 @@ impl S3Client {
             host = format!("{host}:{port}");
         }
 
-        let http = Client::builder().timeout(config.timeout);
-        // 署名はホストとパスに結び付くため、リダイレクト先には追従できない。
-        let http = http.redirect(reqwest::redirect::Policy::none());
+        let http = Client::builder();
+        // Workersのfetchではクライアント単位の設定ができない。タイムアウトはリクエストごとに指定する。
+        #[cfg(not(target_arch = "wasm32"))]
+        let http = http
+            .timeout(config.timeout)
+            // 署名はホストとパスに結び付くため、リダイレクト先には追従できない。
+            .redirect(reqwest::redirect::Policy::none());
         let http = http
             .build()
             .map_err(|e| invalid(format!("failed to build HTTP client: {e}")))?;
@@ -110,6 +116,8 @@ impl S3Client {
             credentials: config.credentials.clone(),
             copy_mode: config.copy_mode,
             list_page_size: config.list_page_size,
+            #[cfg(target_arch = "wasm32")]
+            timeout: config.timeout,
         })
     }
 
@@ -164,9 +172,18 @@ impl S3Client {
             operation,
             source: source.without_url(),
         };
-        let response = request.send().await.map_err(transport)?;
-        let status = response.status();
-        let body = response.bytes().await.map_err(transport)?.to_vec();
+        #[cfg(target_arch = "wasm32")]
+        let request = request.timeout(self.timeout);
+        let exchange = async {
+            let response = request.send().await?;
+            let status = response.status();
+            let body = response.bytes().await?.to_vec();
+            Ok((status, body))
+        };
+        // Workersは単一スレッドなので、JSの値を持つfutureもSendとして扱える。
+        #[cfg(target_arch = "wasm32")]
+        let exchange = send_wrapper::SendWrapper::new(exchange);
+        let (status, body) = exchange.await.map_err(transport)?;
         if status.is_success() {
             Ok(body)
         } else {
