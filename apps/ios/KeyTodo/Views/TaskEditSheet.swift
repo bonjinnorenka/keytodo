@@ -129,6 +129,8 @@ struct TaskEditSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("閉じる") { dismiss() }
+                        // 保存中に閉じると失敗に気づかず入力も失われるため無効化する。
+                        .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isSaving ? "保存中" : (editingTask == nil ? "追加" : "保存")) {
@@ -139,6 +141,8 @@ struct TaskEditSheet: View {
             }
             .interactiveDismissDisabled(isSaving)
         }
+        // DatePickerは環境のタイムゾーンで表示する。接続設定のタイムゾーンに合わせる。
+        .environment(\.timeZone, timeZone)
         .presentationDetents([.large])
         .task { await loadInitial() }
     }

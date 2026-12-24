@@ -18,7 +18,9 @@ final class CoreTaskRepository: TaskRepository, @unchecked Sendable {
     // MARK: - TaskRepository
 
     func list(_ filter: TaskFilter) async throws -> [TodoTask] {
-        let result = try await client.list(status: Self.ffiStatus(filter.status))
+        let result = try await mapErrors {
+            try await self.client.list(status: Self.ffiStatus(filter.status))
+        }
         return result.tasks
             .map(Self.todoTask)
             .filter { task in
@@ -28,7 +30,7 @@ final class CoreTaskRepository: TaskRepository, @unchecked Sendable {
     }
 
     func detail(id: TodoTask.ID) async throws -> TodoTaskDetail {
-        let detail = try await client.detail(id: id)
+        let detail = try await mapErrors { try await self.client.detail(id: id) }
         return TodoTaskDetail(
             task: Self.todoTask(detail.task),
             description: detail.description
@@ -44,7 +46,8 @@ final class CoreTaskRepository: TaskRepository, @unchecked Sendable {
             description: draft.description
         )
         // Transportエラー時は適用されたか不明で重複し得るため、自動再試行しない。
-        return Self.todoTask(try await client.create(draft: input))
+        // Partialも再試行すると同じタスクが重複し得るため、エラー変換のみで再実行はしない。
+        return Self.todoTask(try await mapErrors { try await self.client.create(draft: input) })
     }
 
     func update(id: TodoTask.ID, _ patch: TaskPatch) async throws -> TodoTask {
@@ -122,12 +125,14 @@ final class CoreTaskRepository: TaskRepository, @unchecked Sendable {
         )
     }
 
+    /// RFC 3339(オフセット付き)にする。オフセットなしで渡すとcore側のタイムゾーン解釈に
+    /// 依存し、アプリとcoreで食い違うとずれて保存されるため。
     private func dueInputString(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = settings.timeZoneObject
-        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm"
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ssXXXXX"
         return formatter.string(from: date)
     }
 
@@ -142,7 +147,21 @@ final class CoreTaskRepository: TaskRepository, @unchecked Sendable {
         }
     }
 
+    /// KeyTodoErrorをRepositoryErrorに写す。それ以外はTransport扱い。
+    private func mapErrors<T: Sendable>(
+        _ operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        do {
+            return try await operation()
+        } catch let error as KeyTodoError {
+            throw Self.repositoryError(error)
+        } catch {
+            throw RepositoryError.transport
+        }
+    }
+
     /// `Partial` は書き込み成功・後片付け残り。同じ操作を再実行して復旧する。
+    /// 冪等な操作(update/complete/reopen/delete)にのみ使うこと。
     private func withPartialRetry<T: Sendable>(
         _ operation: @Sendable () async throws -> T
     ) async throws -> T {

@@ -231,23 +231,33 @@ struct TaskListView: View {
     private var emptyState: some View {
         let status = viewModel.selectedTab
         let filtered = viewModel.hasActiveFilters
-        ContentUnavailableView {
-            Label(filtered ? "条件に合うタスクはありません" : (status == .active ? "未完了のタスクはありません" : "完了したタスクはありません"),
-                  systemImage: "checklist")
-        } description: {
-            Text(filtered
-                 ? (viewModel.selectedTags.count > 1 ? "選んだタグをすべて含むタスクだけを表示しています。" : "")
-                 : (status == .active ? "追加すると、期限は今日になります。" : ""))
-        } actions: {
-            if filtered {
-                Button("絞り込みを解除") { viewModel.clearFilters() }
-                    .buttonStyle(.borderedProminent)
-            } else if let error = viewModel.errors[status] {
+        if let error = viewModel.errors[status], viewModel.baseTasks.isEmpty {
+            // 取得失敗時は「タスクがない」とは出さない。
+            ContentUnavailableView {
+                Label("一覧を取得できません", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(error.message)
+            } actions: {
                 Button("もう一度試す") { Task { await viewModel.load(status) } }
                     .buttonStyle(.borderedProminent)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ContentUnavailableView {
+                Label(filtered ? "条件に合うタスクはありません" : (status == .active ? "未完了のタスクはありません" : "完了したタスクはありません"),
+                      systemImage: "checklist")
+            } description: {
+                Text(filtered
+                     ? (viewModel.selectedTags.count > 1 ? "選んだタグをすべて含むタスクだけを表示しています。" : "")
+                     : (status == .active ? "追加すると、期限は今日になります。" : ""))
+            } actions: {
+                if filtered {
+                    Button("絞り込みを解除") { viewModel.clearFilters() }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - ドック

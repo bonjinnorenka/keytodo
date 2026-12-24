@@ -10,6 +10,8 @@ final class AppModel {
     private(set) var repository: (any TaskRepository)?
     /// リポジトリ生成時のエラー(設定不備など)。
     private(set) var repositoryError: RepositoryError?
+    /// Keychainの読み取りに失敗したか。未設定とは区別する。
+    private(set) var keychainReadError = false
 
     init() {
         reload()
@@ -17,7 +19,13 @@ final class AppModel {
 
     /// Keychainから読み直してリポジトリを組み立てる。
     func reload() {
-        settings = KeychainStore.load()
+        do {
+            settings = try KeychainStore.load()
+            keychainReadError = false
+        } catch {
+            settings = nil
+            keychainReadError = true
+        }
         rebuild()
     }
 
@@ -25,6 +33,7 @@ final class AppModel {
     func saveSettings(_ newSettings: StorageSettings) throws {
         try KeychainStore.save(newSettings)
         settings = newSettings
+        keychainReadError = false
         rebuild()
     }
 

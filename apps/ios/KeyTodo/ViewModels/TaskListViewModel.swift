@@ -3,6 +3,8 @@ import Observation
 import UIKit
 
 /// 一覧画面の状態。active/archiveの両方を保持し、表示中の方だけを絞り込む。
+/// 画面の状態を更新するため、メインアクターで動かす。
+@MainActor
 @Observable
 final class TaskListViewModel {
     private let repository: any TaskRepository
@@ -13,6 +15,8 @@ final class TaskListViewModel {
     private(set) var loaded: Set<TodoTask.Status> = []
     private(set) var errors: [TodoTask.Status: RepositoryError] = [:]
     private(set) var loading: Set<TodoTask.Status> = []
+    /// 書き込みのたびに増やす。一覧取得のレース検出に使う。
+    private var generation = 0
 
     var selectedTab: TodoTask.Status = .active
     var category: String?
@@ -42,15 +46,25 @@ final class TaskListViewModel {
         guard !loading.contains(status) else { return }
         loading.insert(status)
         defer { loading.remove(status) }
-        do {
-            let filter = TaskFilter(status: status)
-            tasks[status] = try await repository.list(filter)
-            loaded.insert(status)
-            errors[status] = nil
-        } catch let error as RepositoryError {
-            errors[status] = error
-        } catch {
-            errors[status] = .transport
+        while true {
+            // 取得中に書き込みが入ると、古い一覧で追加や完了が画面上で巻き戻る。
+            // 開始時の世代と変わっていたら結果を捨てて取り直す。
+            let generationAtStart = generation
+            do {
+                let fetched = try await repository.list(TaskFilter(status: status))
+                if generation == generationAtStart {
+                    tasks[status] = fetched
+                    loaded.insert(status)
+                    errors[status] = nil
+                    return
+                }
+            } catch let error as RepositoryError {
+                errors[status] = error
+                return
+            } catch {
+                errors[status] = .transport
+                return
+            }
         }
     }
 
@@ -169,12 +183,18 @@ final class TaskListViewModel {
 
     /// coreと同じ並び(期限昇順、期限なし末尾)でローカル配列に差し込む。
     private func place(_ task: TodoTask) {
-        removeLocal(task.id)
+        generation += 1
+        removeLocalSilently(task.id)
         tasks[task.status, default: []].append(task)
         tasks[task.status]?.sort(by: Self.taskOrder)
     }
 
     private func removeLocal(_ id: TodoTask.ID) {
+        generation += 1
+        removeLocalSilently(id)
+    }
+
+    private func removeLocalSilently(_ id: TodoTask.ID) {
         for status in TodoTask.Status.allCases {
             tasks[status]?.removeAll { $0.id == id }
         }

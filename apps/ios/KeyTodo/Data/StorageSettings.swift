@@ -4,7 +4,7 @@ import Security
 /// S3互換ストレージへの接続設定。R2以外のエンドポイントも指定できる。
 /// シークレットはKeychainに保存し、バイナリやリポジトリには埋め込まない。
 /// 生成バインディングの `ConnectionSettings` と衝突しないよう `StorageSettings` とする。
-struct StorageSettings: Codable, Sendable, Equatable {
+struct StorageSettings: Codable, Sendable, Hashable {
     enum AddressingStyle: String, Codable, Sendable, CaseIterable {
         /// `https://endpoint/bucket/key`
         case path
@@ -69,7 +69,9 @@ enum KeychainStore {
     private static let service = "app.keytodo.connection"
     private static let account = "default"
 
-    static func load() -> StorageSettings? {
+    /// 未保存ならnil。読み取り自体の失敗(ロック中等)はthrowする。
+    /// 失敗を未設定とみなすと、保存済みでも初期設定画面を出してしまうため。
+    static func load() throws -> StorageSettings? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -78,9 +80,15 @@ enum KeychainStore {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
-        return try? JSONDecoder().decode(StorageSettings.self, from: data)
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else { throw KeychainError(status: status) }
+        guard let data = item as? Data else { return nil }
+        do {
+            return try JSONDecoder().decode(StorageSettings.self, from: data)
+        } catch {
+            throw KeychainError(status: errSecDecode)
+        }
     }
 
     static func save(_ settings: StorageSettings) throws {

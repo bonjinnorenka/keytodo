@@ -27,6 +27,13 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            if appModel.keychainReadError {
+                Section {
+                    Text("保存済みの設定をKeychainから読み取れませんでした。端末のロックを解除して開き直すか、入力し直して保存してください。")
+                        .foregroundStyle(AppColors.red)
+                }
+            }
+
             if let repositoryError = appModel.repositoryError {
                 Section {
                     Text(repositoryError.message)

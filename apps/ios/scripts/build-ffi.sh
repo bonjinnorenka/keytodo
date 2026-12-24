@@ -35,6 +35,8 @@ echo "uniffi-bindgen: $BINDGEN"
   --language swift \
   --out-dir Generated
 
+# 出力先が残っていると失敗するため、生成物なので消してから作り直す。
+rm -rf KeyTodoFFI.xcframework
 xcodebuild -create-xcframework \
   -library ffi/target/aarch64-apple-ios/release/libkeytodo_ffi.a -headers Generated \
   -library ffi/target/aarch64-apple-ios-sim/release/libkeytodo_ffi.a -headers Generated \

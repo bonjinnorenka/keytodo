@@ -109,7 +109,9 @@ enum RepositoryError: Error, Sendable, Equatable {
         case .config(let message): "接続設定を確認してください。\(message)"
         case .notFound: "タスクが見つかりません。ほかの端末で削除された可能性があります。"
         case .partial: "保存しましたが、古いデータの削除が残っています。"
-        case .transport: "通信に失敗しました。もう一度試してください。"
+        // 書き込みは適用されたか不明なことがある。安易な再試行は重複(特に作成)に
+        // つながるため、まず一覧の更新を促す。
+        case .transport: "通信に失敗しました。反映されたか不明な場合があるので、先に一覧を更新して確認してください。"
         case .storage(let status): "ストレージでエラーが発生しました(HTTP \(status))。"
         case .invalidResponse: "ストレージの応答を解釈できませんでした。"
         case .notConfigured: "接続設定をしてください。"
