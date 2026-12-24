@@ -1,7 +1,7 @@
 //! KeyTodoのMCP Server。
 //!
-//! RunBridgeのHandlerとしてStateless Streamable HTTPを提供する。認証は実装していないが、
-//! [`router`] に対してRunBridgeのMiddlewareを追加することで外側から組み込める。
+//! RunBridgeのHandlerとしてStateless Streamable HTTPを提供する。認証は [`HttpConfig::token`] による
+//! 共有Bearerトークンのみで、ほかの方式はRunBridgeのMiddlewareを追加して外側から組み込める。
 
 mod config;
 mod protocol;
@@ -10,7 +10,7 @@ mod tools;
 use keytodo_core::KeyTodo;
 use runbridge::{Method, Request, Response, Router, handler};
 
-pub use config::{Config, HttpConfig};
+pub use config::{Config, HttpConfig, Token};
 
 /// `POST /mcp` と `GET /health` を持つRouterを作る。
 pub fn router(todo: KeyTodo, time_zone: jiff::tz::TimeZone, http: &HttpConfig) -> Router {

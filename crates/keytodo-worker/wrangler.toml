@@ -1,15 +1,11 @@
 name = "keytodo"
 main = "build/index.js"
 compatibility_date = "2026-12-01"
-# 認証がないため、そのままでは公開しないこと(リポジトリのREADMEを参照)。
-workers_dev = false
+# KEYTODO_MCP_TOKENがないとすべてのリクエストを拒否する(リポジトリのREADMEを参照)。
+workers_dev = true
+preview_urls = false
+# 接続先などの個人の値はダッシュボードで設定し、デプロイで消さない。
+keep_vars = true
 
 [build]
 command = "worker-build --release"
-
-[vars]
-KEYTODO_S3_ENDPOINT = "http://127.0.0.1:3900"
-KEYTODO_S3_REGION = "garage"
-KEYTODO_S3_BUCKET = "keytodo-test"
-
-# キーはここに書かず、ローカルは .dev.vars、本番は `wrangler secret put` で渡す。

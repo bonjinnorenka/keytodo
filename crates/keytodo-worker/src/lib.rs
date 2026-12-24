@@ -63,6 +63,8 @@ fn load_config(env: &Env) -> keytodo_core::Result<Config> {
 
 fn build_app(env: &Env) -> keytodo_core::Result<RunBridge> {
     let config = load_config(env)?;
+    // Workersは公開URLを持つため、認証の設定漏れがあれば動かさない。
+    config.http.require_auth()?;
     let todo = KeyTodo::new(&config.s3)?;
     Ok(RunBridge::builder()
         .router(router(todo, config.s3.time_zone.clone(), &config.http))

@@ -1,7 +1,8 @@
-use std::{str::FromStr, time::Duration};
+use std::{fmt, str::FromStr, time::Duration};
 
 use jiff::tz::TimeZone;
 use keytodo_core::{Credentials, Error, Result, S3Config};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -17,14 +18,73 @@ pub struct HttpConfig {
     pub allowed_hosts: Vec<String>,
     /// 受け付けるOriginヘッダー。空ならOrigin付きのリクエストをすべて拒否する。
     pub allowed_origins: Vec<String>,
+    /// `/mcp` に要求するBearerトークン。`None` なら認証しない。
+    pub token: Option<Token>,
+    /// トークンなしでの公開を明示的に許可する。[`HttpConfig::require_auth`] だけが参照する。
+    pub allow_unauthenticated: bool,
+}
+
+impl HttpConfig {
+    /// インターネットに公開される環境向け。トークンがなく、認証なしの明示もなければエラーにする。
+    pub fn require_auth(&self) -> Result<()> {
+        if self.token.is_some() || self.allow_unauthenticated {
+            return Ok(());
+        }
+        Err(Error::Config(
+            "KEYTODO_MCP_TOKEN is required (set KEYTODO_MCP_ALLOW_UNAUTHENTICATED=true \
+             only if something else authenticates every request)"
+                .into(),
+        ))
+    }
+}
+
+/// Bearerトークン。ログに出ないように `Debug` では値を隠す。
+#[derive(Clone)]
+pub struct Token(String);
+
+impl Token {
+    const MIN_LENGTH: usize = 32;
+
+    /// 空白を含まない32文字以上のASCIIだけを受け付ける。
+    pub fn new(value: impl Into<String>) -> Result<Self> {
+        let value = value.into();
+        if value.len() < Self::MIN_LENGTH || !value.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Error::Config(format!(
+                "KEYTODO_MCP_TOKEN must be at least {} ASCII characters without spaces",
+                Self::MIN_LENGTH
+            )));
+        }
+        Ok(Self(value))
+    }
+
+    /// 比較にかかる時間から内容を推測されないよう、ハッシュ値を全byte比較する。
+    pub(crate) fn matches(&self, candidate: &str) -> bool {
+        let expected = Sha256::digest(self.0.as_bytes());
+        let actual = Sha256::digest(candidate.as_bytes());
+        let difference = expected
+            .iter()
+            .zip(actual.iter())
+            .fold(0, |acc, (a, b)| acc | (a ^ b));
+        std::hint::black_box(difference) == 0
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(***)")
+    }
 }
 
 impl Config {
     pub fn from_env() -> Result<Self> {
+        // 読めない値を未設定とみなすと、認証なしで起動してしまう。
+        if let Err(std::env::VarError::NotUnicode(_)) = std::env::var("KEYTODO_MCP_TOKEN") {
+            return Err(Error::Config("KEYTODO_MCP_TOKEN must be ASCII".into()));
+        }
         Self::from_lookup(|name| std::env::var(name).ok())
     }
 
-    /// 空文字列は未設定として扱う。
+    /// 空文字列は未設定として扱う。ただし `KEYTODO_MCP_TOKEN` の空文字列はエラーにする。
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let get = |name: &str| lookup(name).filter(|value| !value.is_empty());
         let require =
@@ -69,11 +129,22 @@ impl Config {
         Ok(Self {
             s3,
             http: HttpConfig {
-                // 認証がないため、明示しない限り外部には公開しない。
+                // 認証は任意のため、明示しない限り外部には公開しない。
                 host: get("KEYTODO_MCP_HOST").unwrap_or_else(|| "127.0.0.1".into()),
                 port: number("PORT", &get("PORT").unwrap_or_else(|| "8080".into()))?,
                 allowed_hosts: list("KEYTODO_MCP_ALLOWED_HOSTS", "localhost,127.0.0.1,::1"),
                 allowed_origins: list("KEYTODO_MCP_ALLOWED_ORIGINS", ""),
+                // 空の指定は設定ミスとみなし、認証なしにはしない。
+                token: lookup("KEYTODO_MCP_TOKEN").map(Token::new).transpose()?,
+                allow_unauthenticated: match get("KEYTODO_MCP_ALLOW_UNAUTHENTICATED").as_deref() {
+                    None | Some("false") => false,
+                    Some("true") => true,
+                    Some(_) => {
+                        return Err(Error::Config(
+                            "KEYTODO_MCP_ALLOW_UNAUTHENTICATED must be true or false".into(),
+                        ));
+                    }
+                },
             },
         })
     }
@@ -115,6 +186,8 @@ mod tests {
         assert_eq!(config.http.port, 8080);
         assert!(!config.http.allowed_hosts.contains(&"*".to_string()));
         assert!(config.http.allowed_origins.is_empty());
+        assert!(config.http.token.is_none());
+        assert!(!config.http.allow_unauthenticated);
         assert_eq!(config.s3.root_prefix, "keytodo");
     }
 
@@ -152,6 +225,17 @@ mod tests {
     }
 
     #[test]
+    fn public_deployments_need_a_token_or_an_explicit_opt_out() {
+        assert!(load(&[]).unwrap().http.require_auth().is_err());
+        let token = "0123456789abcdef0123456789abcdef";
+        let config = load(&[("KEYTODO_MCP_TOKEN", token)]).unwrap();
+        config.http.require_auth().unwrap();
+        assert!(!format!("{config:?}").contains(token));
+        let config = load(&[("KEYTODO_MCP_ALLOW_UNAUTHENTICATED", "true")]).unwrap();
+        config.http.require_auth().unwrap();
+    }
+
+    #[test]
     fn invalid_values_are_rejected() {
         for entry in [
             ("KEYTODO_S3_BUCKET", ""),
@@ -159,6 +243,10 @@ mod tests {
             ("KEYTODO_S3_COPY_MODE", "maybe"),
             ("KEYTODO_TIMEZONE", "Mars/Olympus"),
             ("PORT", "http"),
+            ("KEYTODO_MCP_TOKEN", ""),
+            ("KEYTODO_MCP_TOKEN", "too-short"),
+            ("KEYTODO_MCP_TOKEN", "0123456789abcdef 0123456789abcdef"),
+            ("KEYTODO_MCP_ALLOW_UNAUTHENTICATED", "yes"),
         ] {
             assert!(load(&[entry]).is_err(), "{entry:?}");
         }
