@@ -81,6 +81,9 @@ mod workers {
 
     use super::*;
 
+    /// setTimeoutに渡せる最大値(約24.8日)。超えると桁があふれ、即座にタイムアウトする。
+    const MAX_TIMEOUT: Duration = Duration::from_millis(i32::MAX as u64);
+
     #[derive(Debug, Clone)]
     pub(crate) struct Transport {
         timeout: Duration,
@@ -88,7 +91,9 @@ mod workers {
 
     impl Transport {
         pub fn new(timeout: Duration) -> Result<Self, BoxError> {
-            Ok(Self { timeout })
+            Ok(Self {
+                timeout: timeout.min(MAX_TIMEOUT),
+            })
         }
 
         pub async fn send(&self, outgoing: Outgoing) -> Result<(StatusCode, Vec<u8>), BoxError> {
@@ -103,31 +108,43 @@ mod workers {
     ) -> Result<(StatusCode, Vec<u8>), BoxError> {
         let controller = AbortController::default();
         let signal = controller.signal();
+        // 例外の文言にはURLが入り得るため、どの段階で失敗したかだけを残す。
         let exchange = async {
-            let headers = Headers::new();
-            for (name, value) in &outgoing.headers {
-                headers.set(name, value)?;
-            }
-            let mut init = RequestInit::new();
-            init.with_method(outgoing.method.as_str().to_string().into())
-                .with_headers(headers)
-                .with_redirect(RequestRedirect::Manual);
-            if outgoing.method == Method::PUT {
-                let body = js_sys::Uint8Array::from(outgoing.body.as_slice());
-                init.with_body(Some(body.into()));
-            }
-            let request = Request::new_with_init(&outgoing.url, &init)?;
-            let mut response = Fetch::Request(request).send_with_signal(&signal).await?;
+            let request = build_request(&outgoing).map_err(|_| "failed to build request")?;
+            let mut response = Fetch::Request(request)
+                .send_with_signal(&signal)
+                .await
+                .map_err(|_| "failed to connect or receive a response")?;
             let status = response.status_code();
-            Ok::<_, worker::Error>((status, response.bytes().await?))
+            let body = response
+                .bytes()
+                .await
+                .map_err(|_| "failed to read response body")?;
+            Ok::<_, &'static str>((status, body))
         };
         match select(pin!(exchange), pin!(Delay::from(timeout))).await {
             Either::Left((Ok((status, body)), _)) => Ok((StatusCode::from_u16(status)?, body)),
-            Either::Left((Err(_), _)) => Err("network error".into()),
+            Either::Left((Err(stage), _)) => Err(stage.into()),
             Either::Right(_) => {
                 controller.abort();
                 Err("request timed out".into())
             }
         }
+    }
+
+    fn build_request(outgoing: &Outgoing) -> worker::Result<Request> {
+        let headers = Headers::new();
+        for (name, value) in &outgoing.headers {
+            headers.set(name, value)?;
+        }
+        let mut init = RequestInit::new();
+        init.with_method(outgoing.method.as_str().to_string().into())
+            .with_headers(headers)
+            .with_redirect(RequestRedirect::Manual);
+        if outgoing.method == Method::PUT {
+            let body = js_sys::Uint8Array::from(outgoing.body.as_slice());
+            init.with_body(Some(body.into()));
+        }
+        Request::new_with_init(&outgoing.url, &init)
     }
 }

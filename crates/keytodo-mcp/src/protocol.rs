@@ -115,7 +115,8 @@ impl McpHandler {
             }));
         };
         let params = match message.get("params") {
-            None => Map::new(),
+            // 省略する代わりにnullを送るクライアントもある。
+            None | Some(Value::Null) => Map::new(),
             Some(Value::Object(params)) => params.clone(),
             Some(_) => return Err(invalid("Invalid request: params must be an object")),
         };
@@ -151,6 +152,7 @@ impl McpHandler {
                 .iter()
                 .any(|allowed| host_matches(allowed, &host))
             {
+                log::warn!("rejected request: Host {:?} is not allowed", host.as_str());
                 return Err(text_response(403, "Forbidden: Host header is not allowed"));
             }
         }
@@ -160,6 +162,7 @@ impl McpHandler {
                 .iter()
                 .any(|allowed| origin_matches(allowed, origin))
         {
+            log::warn!("rejected request: Origin {origin:?} is not allowed");
             return Err(text_response(
                 403,
                 "Forbidden: Origin header is not allowed",
@@ -382,6 +385,12 @@ fn check_headers(
                 INVALID_REQUEST,
                 "MCP-Protocol-Version header does not match params.protocolVersion",
             ));
+        }
+        // ハンドシェイクでは省略できるが、付けるなら一致しなければならない。
+        if header.is_some_and(|version| version >= MODERN)
+            && request.headers.contains_key("Mcp-Method")
+        {
+            require_header(request, "Mcp-Method", method)?;
         }
         return Ok(());
     }

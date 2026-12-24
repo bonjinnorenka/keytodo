@@ -56,8 +56,12 @@ assert.equal((await call('get_task', { id: task.id })).description, 'new body');
 assert.equal((await call('delete_task', { id: task.id })).deleted, true);
 
 const created = await Promise.all(Array.from({ length: 20 }, (_, i) => call('create_task', { name: `wasm-${i}` })));
-const listed = (await call('list_tasks', {})).tasks.map((item) => item.id);
-assert.ok(created.every((item) => listed.includes(item.task.id)));
-await Promise.all(created.map((item) => call('delete_task', { id: item.task.id })));
+try {
+  // 既定の上限(100件)では、既存のタスクが多いと作成したものが切り捨てられる。
+  const listed = (await call('list_tasks', { limit: 1_000_000 })).tasks.map((item) => item.id);
+  assert.ok(created.every((item) => listed.includes(item.task.id)));
+} finally {
+  await Promise.all(created.map((item) => call('delete_task', { id: item.task.id })));
+}
 
 console.log('ok');

@@ -182,6 +182,29 @@ async fn headers_must_agree_with_the_body() {
     let mut wrong_tool = request(LATEST, "tools/call", params);
     wrong_tool.headers.insert("Mcp-Name", "get_task");
     assert_eq!(rejection(wrong_tool).await, (400, json!(-32020)));
+
+    // initializeではMcp-Methodを省略できるが、矛盾する値は拒否する。
+    let initialize = || {
+        let mut request = request(LATEST, "initialize", json!({ "protocolVersion": LATEST }));
+        request.headers.remove("Mcp-Method");
+        request
+    };
+    assert_eq!(rejection(initialize()).await, (200, Value::Null));
+    let matching = initialize().with_header("Mcp-Method", "initialize");
+    assert_eq!(rejection(matching).await, (200, Value::Null));
+    let contradicting = initialize().with_header("Mcp-Method", "tools/call");
+    assert_eq!(rejection(contradicting).await, (400, json!(-32020)));
+}
+
+#[tokio::test]
+async fn null_params_are_treated_as_omitted() {
+    let with_params = |params: &str| {
+        request(LEGACY, "tools/list", json!({})).with_body(format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{params}}}"#
+        ))
+    };
+    assert_eq!(rejection(with_params("null")).await, (200, Value::Null));
+    assert_eq!(rejection(with_params("[]")).await, (400, json!(-32600)));
 }
 
 #[tokio::test]
