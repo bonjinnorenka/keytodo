@@ -3,12 +3,12 @@
 //! 設定はネイティブと同じ名前のvarsとsecretsから読む。
 #![cfg(target_arch = "wasm32")]
 
-use std::sync::OnceLock;
+use std::{cell::RefCell, sync::OnceLock};
 
-use keytodo_core::KeyTodo;
+use keytodo_core::{Error, KeyTodo};
 use keytodo_mcp::{Config, router};
 use runbridge::RunBridge;
-use worker::{Context, Env, Request, Response, Result, console_error, console_log, event};
+use worker::{Context, Env, Request, Response, Result, console_error, console_log, event, js_sys};
 
 /// Workersではstderrが読めないため、consoleへ出力する。
 struct ConsoleLogger;
@@ -34,8 +34,34 @@ fn start() {
     }
 }
 
+/// `[vars]` は文字列のほか数値や真偽値でも書けるので、いずれも文字列にして読む。
+/// それ以外の型は、黙って既定値にせず設定の誤りにする。
+fn load_config(env: &Env) -> keytodo_core::Result<Config> {
+    let invalid = RefCell::new(None);
+    let config = Config::from_lookup(|name| {
+        let value = js_sys::Reflect::get(env, &name.into()).ok()?;
+        if value.is_undefined() {
+            return None;
+        }
+        let text = value
+            .as_string()
+            .or_else(|| value.as_f64().map(|number| number.to_string()))
+            .or_else(|| value.as_bool().map(|flag| flag.to_string()));
+        if text.is_none() {
+            invalid.replace(Some(name.to_string()));
+        }
+        text
+    });
+    match invalid.into_inner() {
+        Some(name) => Err(Error::Config(format!(
+            "{name} must be a string or a number"
+        ))),
+        None => config,
+    }
+}
+
 fn build_app(env: &Env) -> keytodo_core::Result<RunBridge> {
-    let config = Config::from_lookup(|name| env.var(name).ok().map(|value| value.to_string()))?;
+    let config = load_config(env)?;
     let todo = KeyTodo::new(&config.s3)?;
     Ok(RunBridge::builder()
         .router(router(todo, config.s3.time_zone.clone(), &config.http))

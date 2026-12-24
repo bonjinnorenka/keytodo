@@ -8,6 +8,8 @@
 //!
 //! セッション、サーバーからの通知、ストリーミングには対応しない。
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use http::{Uri, uri::Authority};
@@ -35,11 +37,13 @@ const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
+#[cfg(not(target_arch = "wasm32"))]
+const INTERNAL_ERROR: i32 = -32603;
 const HEADER_MISMATCH: i32 = -32020;
 const UNSUPPORTED_VERSION: i32 = -32022;
 
 pub(crate) struct McpHandler {
-    tools: Tools,
+    tools: Arc<Tools>,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
 }
@@ -77,7 +81,7 @@ impl Handler for McpHandler {
 impl McpHandler {
     pub fn new(tools: Tools, http: &HttpConfig) -> Self {
         Self {
-            tools,
+            tools: Arc::new(tools),
             allowed_hosts: http.allowed_hosts.clone(),
             allowed_origins: http.allowed_origins.clone(),
         }
@@ -261,14 +265,29 @@ impl McpHandler {
                 let name = params
                     .get("name")
                     .and_then(Value::as_str)
-                    .unwrap_or_default();
-                self.tools
-                    .call(name, Value::Object(arguments))
-                    .await
+                    .unwrap_or_default()
+                    .to_string();
+                self.call_tool(name, Value::Object(arguments))
+                    .await?
                     .ok_or_else(|| Failure::new(200, INVALID_PARAMS, "tool not found"))
             }
             _ => Err(method_not_found(method)),
         }
+    }
+
+    /// Toolを別のタスクで実行する。接続が切れるとサーバーはこのfutureを破棄するが、
+    /// 移動や削除を途中で止めるとタスクが重複して残るため、最後まで実行する。
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn call_tool(&self, name: String, arguments: Value) -> Result<Option<Value>, Failure> {
+        let tools = self.tools.clone();
+        tokio::spawn(async move { tools.call(&name, arguments).await })
+            .await
+            .map_err(|_| Failure::new(500, INTERNAL_ERROR, "tool execution failed"))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn call_tool(&self, name: String, arguments: Value) -> Result<Option<Value>, Failure> {
+        Ok(self.tools.call(&name, arguments).await)
     }
 
     fn initialize(&self, params: &Map<String, Value>) -> Result<Value, Failure> {

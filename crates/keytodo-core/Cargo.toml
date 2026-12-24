@@ -27,6 +27,8 @@ ulid = "3"
 getrandom = { version = "0.4", features = ["wasm_js"] }
 jiff = { workspace = true, features = ["js"] }
 send_wrapper = { version = "0.6", features = ["futures"] }
+futures-util = { version = "0.3", default-features = false }
+worker = "0.9"
 
 [dev-dependencies]
 axum = "0.8"

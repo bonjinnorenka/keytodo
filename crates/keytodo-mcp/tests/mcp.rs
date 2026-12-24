@@ -284,6 +284,34 @@ async fn authentication_can_be_added_as_middleware() {
 }
 
 #[tokio::test]
+async fn tool_calls_finish_even_if_the_client_disconnects() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = RunBridge::builder()
+        .router(mcp_router(&s3_config(&endpoint)))
+        .build();
+    let params = json!({ "name": "create_task", "arguments": { "name": "a" } });
+    // ストレージが応答する前に、リクエストを処理するfutureを破棄する。
+    tokio::select! {
+        response = app.handle_request(request(LATEST, "tools/call", params)) => {
+            panic!("must still be waiting: {response:?}");
+        }
+        accepted = listener.accept() => {
+            let (mut stream, _) = accepted.unwrap();
+            let mut buffer = [0; 1024];
+            assert!(stream.read(&mut buffer).await.unwrap() > 0);
+            drop(app);
+            // Toolが実行中なら、ストレージへの接続は閉じられない。
+            let closed = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+                while stream.read(&mut buffer).await.unwrap() > 0 {}
+            });
+            assert!(closed.await.is_err(), "the tool call was cancelled");
+        }
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires S3-compatible storage"]
 async fn tools_work_against_real_storage() {
     let var = |name: &str| std::env::var(format!("KEYTODO_TEST_S3_{name}")).unwrap();
